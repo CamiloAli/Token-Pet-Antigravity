@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Mascota interactiva flotante para Windows (plugin de Antigravity)</strong><br />
-  5 personajes animados a 60–144 FPS, sonidos sintetizados, física de rebote, accesorios y monitor de cuota de 5 horas en tiempo real.
+  5 personajes animados, sonidos sintetizados, física de rebote, accesorios y monitor de cuota de 5 horas en tiempo real.
 </p>
 
 <p align="center">
