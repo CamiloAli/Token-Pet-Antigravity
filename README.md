@@ -36,6 +36,16 @@
 
 ## 🚀 Instalación (Windows)
 
+### Opción 1: Pídeselo directo a Antigravity (1 clic)
+
+Copia y pega este prompt en cualquier chat de **Antigravity**:
+
+```text
+Instala el plugin Token Pet desde https://github.com/CamiloAli/token-pet en mi carpeta de plugins de Antigravity ("%USERPROFILE%\.gemini\config\plugins\token-pet") y ábrelo automáticamente.
+```
+
+### Opción 2: Instalación manual con Git
+
 Clona este repositorio dentro de tu carpeta de plugins de **Antigravity**:
 
 ```powershell
