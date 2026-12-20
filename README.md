@@ -1,23 +1,42 @@
-# Token Pet 🐾
+<p align="center">
+  <img src="assets/logo.svg" alt="Token Pet Logo" width="92" />
+</p>
 
-Mascota interactiva flotante para tu escritorio de **Windows** integrada como plugin de **Antigravity**.
+<h1 align="center">Token Pet 🐾</h1>
 
-## Características
+<p align="center">
+  <strong>Mascota interactiva flotante para Windows (plugin de Antigravity)</strong><br />
+  5 personajes animados a 60–144 FPS, sonidos sintetizados, física de rebote, accesorios y monitor de cuota de 5 horas en tiempo real.
+</p>
 
-- **5 mascotas originales animadas**: Michi (Gato), Neo-Bot (Robot), Boo (Fantasmita), Capi (Capibara) y Axo (Ajolote).
-- **Motor fluido a 60–144 FPS** con caminata animada, siesta (`Zzz`), física de lanzamiento y rebote por los bordes de tu pantalla.
-- **Reacciones en vivo**:
-  - Cara de susto y pataleo al lanzarla con el cursor.
-  - Modo furia con fuego por detrás cuando se consumen tokens (`-X.XK`).
-  - Confeti y fanfarria al hacer doble clic o cuando se recarga tu cuota al 100%.
-- **Accesorios**: Lentes de sol, Corona dorada, Audífonos y Gorrito de fiesta.
-- **Monitor de cuota de 5 horas**: porcentaje restante, cuenta regresiva de reseteo y tokens globales (con opción para ocultar por completo la interfaz).
-- **Ícono en segundo plano (bandeja de Windows)**: configura todo desde un panel oscuro movible que recuerda dónde lo dejaste.
+<p align="center">
+  <img src="assets/banner.jpg" alt="Token Pet — 5 mascotas animadas y monitor de cuota de 5h" width="100%" />
+</p>
+
+---
+
+## ✨ Características
+
+- **5 mascotas originales animadas**: **Michi** (Gato), **Neo-Bot** (Robot), **Boo** (Fantasmita), **Capi** (Capibara) y **Axo** (Ajolote).
+- **Motor nativo fluido (60–144 FPS)**: caminata con patitas animadas, siesta automática (`Zzz`) al estar inactivo, y física de lanzamiento con rebote por los 4 bordes de tu pantalla.
+- **Reacciones en tiempo real**:
+  - 🔥 **Modo furia con fuego**: al consumirse tokens, frunce el ceño con llamas animadas por detrás y muestra `-X.XK` en rojo.
+  - 😱 **Modo susto al lanzarlo**: abre los ojos de par en par, patalea en el aire y grita `"¡AAAAAH!"`.
+  - 🎉 **Confeti y fanfarria**: al hacer doble clic o cuando tu cuota de 5 horas se recarga al 100%.
+- **Accesorios combinables**: Lentes de sol, Corona dorada, Audífonos y Gorrito de fiesta.
+- **Monitor de cuota de 5 horas**: porcentaje restante, cuenta regresiva de reseteo y tokens globales de todos tus chats (con opción para **ocultar por completo la interfaz**).
+- **Ícono en segundo plano (bandeja de Windows)**: abre un panel oscuro movible que recuerda dónde lo dejaste.
 - **Cero dependencias**: funciona nativamente en Windows 10/11 (PowerShell + WPF).
 
-## Instalación (Windows)
+<p align="center">
+  <img src="assets/features.jpg" alt="Reacciones de Token Pet: modo furia con fuego, susto al lanzarlo y panel de configuración" width="100%" />
+</p>
 
-Clona este repositorio dentro de tu carpeta de plugins de Antigravity:
+---
+
+## 🚀 Instalación (Windows)
+
+Clona este repositorio dentro de tu carpeta de plugins de **Antigravity**:
 
 ```powershell
 git clone https://github.com/CamiloAli/token-pet.git "$env:USERPROFILE\.gemini\config\plugins\token-pet"
@@ -30,3 +49,17 @@ Luego abre cualquier chat en **Antigravity** y escribe:
 ```
 
 ¡Listo! Antigravity detecta el plugin automáticamente y lo conecta a tu propia cuenta y cuota de tokens.
+
+---
+
+## 🎮 Controles rápidos
+
+| Acción | Control |
+| :--- | :--- |
+| **Mover libremente** | Arrastrar con clic izquierdo |
+| **Lanzar y rebotar** | Arrastrar y soltar con impulso |
+| **Acariciar / sonido** | Clic izquierdo rápido |
+| **Confeti de fiesta** | Doble clic sobre la mascota |
+| **Cambiar tamaño** | Rueda del ratón encima |
+| **Panel de configuración** | Clic en el ícono de gatito en la bandeja de Windows (o clic derecho en la mascota) |
+| **Mostrar / ocultar Usados y Faltan** | Clic en la tarjetita de cuota |
