@@ -17,15 +17,15 @@
 
 ## ✨ Características
 
-- **5 mascotas originales animadas**: **Michi** (Gato), **Neo-Bot** (Robot), **Boo** (Fantasmita), **Capi** (Capibara) y **Axo** (Ajolote).
+- **5 mascotas originales en vector HD**: **Michi** (Gato), **Neo-Bot** (Robot), **Boo** (Fantasmita), **Capi** (Capibara) y **Axo** (Ajolote) con degradados, brillos y expresiones vivas.
 - **Motor nativo fluido (60–144 FPS)**: caminata con patitas animadas, siesta automática (`Zzz`) al estar inactivo, y física de lanzamiento con rebote por los 4 bordes de tu pantalla.
 - **Reacciones en tiempo real**:
-  - 🔥 **Modo furia con fuego**: al consumirse tokens, frunce el ceño con llamas animadas por detrás y muestra `-X.XK` en rojo.
+  - 🔥 **Modo furia con fuego**: al consumirse tokens, frunce el ceño con llamas animadas por detrás y muestra la píldora roja brillante `🐾 -X.XK`.
   - 😱 **Modo susto al lanzarlo**: abre los ojos de par en par, patalea en el aire y grita `"¡AAAAAH!"`.
   - 🎉 **Confeti y fanfarria**: al hacer doble clic o cuando tu cuota de 5 horas se recarga al 100%.
 - **Accesorios combinables**: Lentes de sol, Corona dorada, Audífonos y Gorrito de fiesta.
-- **Monitor de cuota de 5 horas**: porcentaje restante, cuenta regresiva de reseteo y tokens globales de todos tus chats (con opción para **ocultar por completo la interfaz**).
-- **Ícono en segundo plano (bandeja de Windows)**: abre un panel oscuro movible que recuerda dónde lo dejaste.
+- **Barra de cuota *glassmorphism* separable**: porcentaje restante, cuenta regresiva de reseteo y desglose detallado (`Input`, `Output`, `Cache`, `Chat actual`, `Turnos` y `Modelo`). Puedes **separarla** en su propia ventana arrastrable u **ocultarla por completo**.
+- **Menú colorido + bandeja de Windows**: panel oscuro movible con emojis, **slider de tamaño (`55%–220%`)** y switches modernos accesible desde el ícono de gatito junto al reloj.
 - **Cero dependencias**: funciona nativamente en Windows 10/11 (PowerShell + WPF).
 
 <p align="center">

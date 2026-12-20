@@ -2,7 +2,7 @@
   "name": "token-pet",
   "displayName": "Token Pet",
   "description": "Mascota interactiva flotante para tu escritorio de Windows con 5 personajes animados (Gato, Robot, Fantasmita, Capibara y Ajolote), sonidos sintetizados, física de rebote, accesorios y monitor de cuota de 5 horas en tiempo real.",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Abre mi mascota Token Pet en la pantalla",

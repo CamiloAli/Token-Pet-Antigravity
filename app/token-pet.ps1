@@ -266,10 +266,26 @@ public class ConfettiParticle
 public class UsageSnapshot
 {
     public long GlobalTokens;
+    public long GlobalInput;
+    public long GlobalOutput;
+    public long GlobalCache;
+    public int  GlobalTurns;
+    public long ActiveChatTokens;
+    public string ActiveModel;
     public bool HasQuota;
     public double RemainingFraction;
     public bool HasReset;
     public DateTime ResetUtc;
+}
+
+public class TranscriptStats
+{
+    public string Sig;
+    public long Input;
+    public long Output;
+    public long Cache;
+    public int  Turns;
+    public string Model;
 }
 
 public class PetNativeEngine
@@ -288,6 +304,7 @@ public class PetNativeEngine
     public Canvas FxCanvas;
     public TextBlock ZzzText;
     public TranslateTransform ZzzTransform;
+    public UIElement DeltaBadge;
     public TextBlock DeltaText;
     public Border BubbleBorder;
     public UIElement ExtraAnimEl;
@@ -345,14 +362,16 @@ public class PetNativeEngine
     private string _brainDir;
     private string _lsAddress;
     private string _csrfToken;
-    private Dictionary<string, Tuple<string, long>> _fileCache = new Dictionary<string, Tuple<string, long>>();
+    private Dictionary<string, TranscriptStats> _fileCache = new Dictionary<string, TranscriptStats>();
     private DateTime _lastQuotaHttpUtc = DateTime.MinValue;
     private double _cachedRem = -1;
     private DateTime _cachedResetUtc = DateTime.MinValue;
     private bool _pollInFlight = false;
-    private static Regex _rxDate = new Regex("\"created_at\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
-    private static Regex _rxIn   = new Regex("\"input_tokens\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
-    private static Regex _rxOut  = new Regex("\"output_tokens\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
+    private static Regex _rxDate  = new Regex("\"created_at\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
+    private static Regex _rxIn    = new Regex("\"input_tokens\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
+    private static Regex _rxOut   = new Regex("\"output_tokens\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
+    private static Regex _rxCache = new Regex("\"cache_read_tokens\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
+    private static Regex _rxModel = new Regex("\"model\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
     private static Regex _rxQuota = new Regex("\"label\"\\s*:\\s*\"(Gemini[^\"]+)\"[\\s\\S]*?\"remainingFraction\"\\s*:\\s*([0-9\\.eE\\-]+)[\\s\\S]*?\"resetTime\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
     private static Regex _rxQuotaAny = new Regex("\"remainingFraction\"\\s*:\\s*([0-9\\.eE\\-]+)[\\s\\S]*?\"resetTime\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
 
@@ -412,12 +431,9 @@ public class PetNativeEngine
 
     public void ShowDelta(string text)
     {
-        if (DeltaText != null)
-        {
-            DeltaText.Text = text;
-            DeltaText.Opacity = 1.0;
-        }
-        _deltaTimeLeft = 2.0;
+        if (DeltaText != null) DeltaText.Text = text;
+        if (DeltaBadge != null) DeltaBadge.Opacity = 1.0;
+        _deltaTimeLeft = 2.4;
     }
 
     public void AddConfettiParticle(UIElement el, double x, double y, double vx, double vy, double life)
@@ -896,8 +912,8 @@ public class PetNativeEngine
         if (_deltaTimeLeft > 0)
         {
             _deltaTimeLeft -= dt;
-            if (DeltaText != null)
-                DeltaText.Opacity = Math.Max(0.0, Math.Min(1.0, _deltaTimeLeft));
+            if (DeltaBadge != null)
+                DeltaBadge.Opacity = Math.Max(0.0, Math.Min(1.0, _deltaTimeLeft));
         }
     }
 
@@ -987,7 +1003,11 @@ public class PetNativeEngine
         }
 
         DateTime windowStart = snap.HasReset ? snap.ResetUtc.AddHours(-5) : nowUtc.AddHours(-5);
-        long total = 0;
+        long totalIn = 0, totalOut = 0, totalCache = 0;
+        int totalTurns = 0;
+        DateTime newestWrite = DateTime.MinValue;
+        long activeChatTok = 0;
+        string activeModel = "";
 
         if (!string.IsNullOrEmpty(_brainDir) && Directory.Exists(_brainDir))
         {
@@ -999,26 +1019,37 @@ public class PetNativeEngine
                 if (fi.LastWriteTimeUtc < windowStart) continue;
 
                 string sig = fi.Length + "|" + fi.LastWriteTimeUtc.Ticks + "|" + windowStart.Ticks;
-                Tuple<string, long> cached;
-                if (_fileCache.TryGetValue(tp, out cached) && cached.Item1 == sig)
+                TranscriptStats st;
+                if (!_fileCache.TryGetValue(tp, out st) || st.Sig != sig)
                 {
-                    total += cached.Item2;
+                    st = ParseTranscript(tp, windowStart, sig);
+                    _fileCache[tp] = st;
                 }
-                else
+                totalIn += st.Input;
+                totalOut += st.Output;
+                totalCache += st.Cache;
+                totalTurns += st.Turns;
+                if (fi.LastWriteTimeUtc > newestWrite)
                 {
-                    long sum = ParseTranscript(tp, windowStart);
-                    _fileCache[tp] = Tuple.Create(sig, sum);
-                    total += sum;
+                    newestWrite = fi.LastWriteTimeUtc;
+                    activeChatTok = st.Input + st.Output;
+                    if (!string.IsNullOrEmpty(st.Model)) activeModel = st.Model;
                 }
             }
         }
-        snap.GlobalTokens = total;
+        snap.GlobalInput = totalIn;
+        snap.GlobalOutput = totalOut;
+        snap.GlobalCache = totalCache;
+        snap.GlobalTokens = totalIn + totalOut;
+        snap.GlobalTurns = totalTurns;
+        snap.ActiveChatTokens = activeChatTok;
+        snap.ActiveModel = activeModel;
         return snap;
     }
 
-    private long ParseTranscript(string path, DateTime windowStartUtc)
+    private TranscriptStats ParseTranscript(string path, DateTime windowStartUtc, string sig)
     {
-        long sum = 0;
+        var st = new TranscriptStats { Sig = sig, Model = "" };
         try
         {
             using (var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -1037,15 +1068,20 @@ public class PetNativeEngine
                             ok = false;
                     }
                     if (!ok) continue;
+                    st.Turns++;
                     var mi = _rxIn.Match(line);
                     var mo = _rxOut.Match(line);
-                    if (mi.Success) sum += long.Parse(mi.Groups[1].Value);
-                    if (mo.Success) sum += long.Parse(mo.Groups[1].Value);
+                    var mc = _rxCache.Match(line);
+                    var mm = _rxModel.Match(line);
+                    if (mi.Success) st.Input += long.Parse(mi.Groups[1].Value);
+                    if (mo.Success) st.Output += long.Parse(mo.Groups[1].Value);
+                    if (mc.Success) st.Cache += long.Parse(mc.Groups[1].Value);
+                    if (mm.Success) st.Model = mm.Groups[1].Value;
                 }
             }
         }
         catch { }
-        return sum;
+        return st;
     }
 }
 "@
@@ -1120,6 +1156,7 @@ $script:State = @{
     sound     = $true
     showUsage = $true
     hideHud   = $false
+    detachHud = $false
     topmost   = $true
     walk      = $true
     physics   = $true
@@ -1127,6 +1164,8 @@ $script:State = @{
     top       = -1.0
     menuLeft  = -1.0
     menuTop   = -1.0
+    hudLeft   = -1.0
+    hudTop    = -1.0
 }
 
 if (Test-Path $StateFile) {
@@ -1138,6 +1177,7 @@ if (Test-Path $StateFile) {
         if ($null -ne $saved.sound) { $script:State.sound = [bool]$saved.sound }
         if ($null -ne $saved.showUsage) { $script:State.showUsage = [bool]$saved.showUsage }
         if ($null -ne $saved.hideHud) { $script:State.hideHud = [bool]$saved.hideHud }
+        if ($null -ne $saved.detachHud) { $script:State.detachHud = [bool]$saved.detachHud }
         if ($null -ne $saved.topmost) { $script:State.topmost = [bool]$saved.topmost }
         if ($null -ne $saved.walk) { $script:State.walk = [bool]$saved.walk }
         if ($null -ne $saved.physics) { $script:State.physics = [bool]$saved.physics }
@@ -1145,6 +1185,8 @@ if (Test-Path $StateFile) {
         if ($null -ne $saved.top) { $script:State.top = [double]$saved.top }
         if ($null -ne $saved.menuLeft) { $script:State.menuLeft = [double]$saved.menuLeft }
         if ($null -ne $saved.menuTop) { $script:State.menuTop = [double]$saved.menuTop }
+        if ($null -ne $saved.hudLeft) { $script:State.hudLeft = [double]$saved.hudLeft }
+        if ($null -ne $saved.hudTop) { $script:State.hudTop = [double]$saved.hudTop }
     } catch { }
 }
 
@@ -1181,10 +1223,11 @@ function Play-Sfx([string]$kind) {
         Background="Transparent"
         Topmost="True"
         ShowInTaskbar="False"
+        ShowActivated="False"
         SizeToContent="WidthAndHeight"
         ResizeMode="NoResize">
-    <Grid x:Name="RootGrid" Background="Transparent" Margin="8">
-        <StackPanel Orientation="Vertical" HorizontalAlignment="Center">
+    <Grid x:Name="RootGrid" Background="Transparent" Margin="6">
+        <StackPanel x:Name="MainStack" Orientation="Vertical" HorizontalAlignment="Center">
             <Border x:Name="BubbleBorder"
                     Background="#E6111827"
                     BorderBrush="#33FFFFFF"
@@ -1207,26 +1250,43 @@ function Play-Sfx([string]$kind) {
                            TextAlignment="Center"/>
             </Border>
 
+            <!-- Glowing Red Token Burn Pill (above mascot, matching reference) -->
+            <Border x:Name="DeltaBadge"
+                    Background="#E6DC2626"
+                    BorderBrush="#FCA5A5"
+                    BorderThickness="1.5"
+                    CornerRadius="14"
+                    Padding="10,4"
+                    Margin="0,0,0,4"
+                    HorizontalAlignment="Center"
+                    Opacity="0"
+                    IsHitTestVisible="False">
+                <Border.Effect>
+                    <DropShadowEffect Color="#EF4444" BlurRadius="14" ShadowDepth="0" Opacity="0.9"/>
+                </Border.Effect>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <!-- Crisp vector paw icon -->
+                    <Canvas Width="14" Height="13" Margin="0,0,6,0" VerticalAlignment="Center">
+                        <Ellipse Canvas.Left="3" Canvas.Top="6" Width="8" Height="6" Fill="#FED7AA"/>
+                        <Ellipse Canvas.Left="0.5" Canvas.Top="2.5" Width="3.5" Height="4" Fill="#FED7AA"/>
+                        <Ellipse Canvas.Left="4.2" Canvas.Top="0.5" Width="3.5" Height="4" Fill="#FED7AA"/>
+                        <Ellipse Canvas.Left="8.2" Canvas.Top="1.5" Width="3.5" Height="4" Fill="#FED7AA"/>
+                        <Ellipse Canvas.Left="10.8" Canvas.Top="4.5" Width="3" Height="3.5" Fill="#FED7AA"/>
+                    </Canvas>
+                    <TextBlock x:Name="DeltaFloatText"
+                               Text="-0"
+                               Foreground="#FFFFFF"
+                               FontFamily="Segoe UI"
+                               FontSize="12.5"
+                               FontWeight="Bold"
+                               VerticalAlignment="Center"/>
+                </StackPanel>
+            </Border>
+
             <Grid x:Name="PetStage" HorizontalAlignment="Center" Cursor="Hand" Background="Transparent">
                 <Grid.LayoutTransform>
                     <ScaleTransform x:Name="PetScaleTransform" ScaleX="1" ScaleY="1"/>
                 </Grid.LayoutTransform>
-
-                <TextBlock x:Name="DeltaFloatText"
-                           Text=""
-                           Foreground="#F87171"
-                           FontFamily="Segoe UI"
-                           FontSize="12.5"
-                           FontWeight="Bold"
-                           HorizontalAlignment="Right"
-                           VerticalAlignment="Top"
-                           Margin="0,2,2,0"
-                           Opacity="0"
-                           IsHitTestVisible="False">
-                    <TextBlock.Effect>
-                        <DropShadowEffect Color="#000000" BlurRadius="6" ShadowDepth="1" Opacity="0.8"/>
-                    </TextBlock.Effect>
-                </TextBlock>
 
                 <TextBlock x:Name="ZzzText"
                            Text="Zzz"
@@ -1247,7 +1307,7 @@ function Play-Sfx([string]$kind) {
                     </TextBlock.Effect>
                 </TextBlock>
 
-                <Canvas x:Name="PetCanvas" Width="140" Height="140" Background="Transparent" RenderTransformOrigin="0.5,0.88">
+                <Canvas x:Name="PetCanvas" Width="140" Height="124" Background="Transparent" RenderTransformOrigin="0.5,0.92">
                     <Canvas.RenderTransform>
                         <TransformGroup>
                             <ScaleTransform x:Name="PetFlipTransform" ScaleX="1" ScaleY="1"/>
@@ -1258,76 +1318,145 @@ function Play-Sfx([string]$kind) {
                     </Canvas.RenderTransform>
                 </Canvas>
 
-                <Canvas x:Name="FxCanvas" Width="140" Height="140" Background="Transparent" IsHitTestVisible="False"/>
+                <Canvas x:Name="FxCanvas" Width="140" Height="124" Background="Transparent" IsHitTestVisible="False"/>
             </Grid>
 
+            <!-- Sleek Horizontal Glassmorphic Quota Pill (tight spacing under mascot, detachable!) -->
             <Border x:Name="QuotaWidget"
-                    Background="#E60D1320"
-                    BorderBrush="#2EFFFFFF"
-                    BorderThickness="1"
-                    CornerRadius="14"
+                    Background="#E6141E30"
+                    BorderBrush="#5567E8F9"
+                    BorderThickness="1.2"
+                    CornerRadius="18"
                     Padding="11,7"
-                    Margin="0,2,0,0"
+                    Margin="0,7,0,0"
                     HorizontalAlignment="Center"
-                    MinWidth="176"
                     Cursor="Hand">
                 <Border.Effect>
-                    <DropShadowEffect Color="#000000" BlurRadius="14" ShadowDepth="3" Opacity="0.45"/>
+                    <DropShadowEffect Color="#22D3EE" BlurRadius="14" ShadowDepth="0" Opacity="0.32"/>
                 </Border.Effect>
                 <StackPanel>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <Ellipse x:Name="QuotaDot" Width="7" Height="7" Fill="#34D399" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <!-- Glowing Capsule Progress Bar -->
+                        <Border x:Name="BarTrackBorder"
+                                Width="84" Height="13"
+                                CornerRadius="6.5"
+                                BorderBrush="#6634D399"
+                                BorderThickness="1.2"
+                                Background="#6609101D"
+                                Padding="1.5"
+                                Margin="0,0,9,0"
+                                VerticalAlignment="Center">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition x:Name="BarFillCol" Width="1*"/>
+                                    <ColumnDefinition x:Name="BarEmptyCol" Width="0*"/>
+                                </Grid.ColumnDefinitions>
+                                <Border x:Name="BarFill" Grid.Column="0" CornerRadius="5">
+                                    <Border.Background>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                            <GradientStop Color="#10B981" Offset="0"/>
+                                            <GradientStop Color="#6EE7B7" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Border.Background>
+                                    <Border.Effect>
+                                        <DropShadowEffect x:Name="BarGlow" Color="#34D399" BlurRadius="8" ShadowDepth="0" Opacity="0.85"/>
+                                    </Border.Effect>
+                                </Border>
+                            </Grid>
+                        </Border>
+
                         <TextBlock x:Name="PctLabel"
-                                   Grid.Column="1"
                                    Text="--%"
                                    Foreground="#FFFFFF"
                                    FontFamily="Segoe UI"
-                                   FontSize="14.5"
+                                   FontSize="12.5"
                                    FontWeight="Bold"
                                    VerticalAlignment="Center"/>
-                        <TextBlock x:Name="ResetLabel"
-                                   Grid.Column="2"
-                                   Text="5h"
-                                   Foreground="#94A3B8"
+                        <TextBlock Text=" • "
+                                   Foreground="#64748B"
                                    FontFamily="Segoe UI"
-                                   FontSize="10.5"
+                                   FontSize="12"
+                                   VerticalAlignment="Center"/>
+                        <TextBlock x:Name="ResetLabel"
+                                   Text="5h"
+                                   Foreground="#CBD5E1"
+                                   FontFamily="Segoe UI"
+                                   FontSize="11.5"
                                    FontWeight="SemiBold"
-                                   VerticalAlignment="Center"
-                                   Margin="10,0,0,0"/>
-                    </Grid>
+                                   VerticalAlignment="Center"/>
+                    </StackPanel>
 
-                    <Grid Height="5" Margin="0,6,0,0">
-                        <Border Background="#1E293B" CornerRadius="2.5"/>
+                    <!-- Detailed Token Breakdown Panel (click pill to expand/collapse) -->
+                    <StackPanel x:Name="DetailRow" Margin="2,8,2,1" Visibility="Visible">
+                        <Rectangle Height="1" Fill="#20FFFFFF" Margin="0,0,0,7"/>
+
+                        <!-- Model & Turns header -->
+                        <Grid Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Border Background="#2238BDF8" CornerRadius="6" Padding="6,1.5" HorizontalAlignment="Left">
+                                <TextBlock x:Name="ModelBadgeLabel" Text="Antigravity" Foreground="#7DD3FC" FontFamily="Segoe UI" FontSize="9.5" FontWeight="SemiBold"/>
+                            </Border>
+                            <TextBlock x:Name="TurnsDetailLabel" Grid.Column="1" Text="0 turnos" Foreground="#94A3B8" FontFamily="Segoe UI" FontSize="9.5" VerticalAlignment="Center"/>
+                        </Grid>
+
+                        <!-- Used vs Remaining -->
+                        <Grid Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="USADOS (5H)" Foreground="#64748B" FontFamily="Segoe UI" FontSize="8.5" FontWeight="Bold"/>
+                                <TextBlock x:Name="UsedTokensLabel" Text="0" Foreground="#F8FAFC" FontFamily="Segoe UI" FontSize="12.5" FontWeight="Bold"/>
+                            </StackPanel>
+                            <Rectangle Grid.Column="1" Width="1" Fill="#24FFFFFF" Margin="8,2"/>
+                            <StackPanel Grid.Column="2" HorizontalAlignment="Right">
+                                <TextBlock Text="FALTAN (EST.)" Foreground="#64748B" FontFamily="Segoe UI" FontSize="8.5" FontWeight="Bold" HorizontalAlignment="Right"/>
+                                <TextBlock x:Name="RemTokensLabel" Text="--" Foreground="#7DD3FC" FontFamily="Segoe UI" FontSize="12.5" FontWeight="Bold" HorizontalAlignment="Right"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- Input / Output / Cache 3-column tiles -->
+                        <Grid Margin="0,0,0,5">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Background="#162135" CornerRadius="7" Padding="6,3.5" Margin="0,0,2,0">
+                                <StackPanel>
+                                    <TextBlock Text="INPUT" Foreground="#38BDF8" FontFamily="Segoe UI" FontSize="8" FontWeight="Bold"/>
+                                    <TextBlock x:Name="InputDetailLabel" Text="0" Foreground="#F1F5F9" FontFamily="Segoe UI" FontSize="10.5" FontWeight="Bold"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Grid.Column="1" Background="#162135" CornerRadius="7" Padding="6,3.5" Margin="2,0,2,0">
+                                <StackPanel>
+                                    <TextBlock Text="OUTPUT" Foreground="#F472B6" FontFamily="Segoe UI" FontSize="8" FontWeight="Bold"/>
+                                    <TextBlock x:Name="OutputDetailLabel" Text="0" Foreground="#F1F5F9" FontFamily="Segoe UI" FontSize="10.5" FontWeight="Bold"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Grid.Column="2" Background="#162135" CornerRadius="7" Padding="6,3.5" Margin="2,0,0,0">
+                                <StackPanel>
+                                    <TextBlock Text="CACHE" Foreground="#A78BFA" FontFamily="Segoe UI" FontSize="8" FontWeight="Bold"/>
+                                    <TextBlock x:Name="CacheDetailLabel" Text="0" Foreground="#F1F5F9" FontFamily="Segoe UI" FontSize="10.5" FontWeight="Bold"/>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <!-- Active Chat & Avg/Turn footer -->
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition x:Name="BarFillCol" Width="1*"/>
-                                <ColumnDefinition x:Name="BarEmptyCol" Width="0*"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <Border x:Name="BarFill" Grid.Column="0" Background="#34D399" CornerRadius="2.5"/>
+                            <TextBlock x:Name="ChatDetailLabel" Text="Chat actual: 0" Foreground="#94A3B8" FontFamily="Segoe UI" FontSize="9.5"/>
+                            <TextBlock x:Name="AvgDetailLabel" Grid.Column="1" Text="~0/turno" Foreground="#64748B" FontFamily="Segoe UI" FontSize="9.5"/>
                         </Grid>
-                    </Grid>
-
-                    <Grid x:Name="DetailRow" Margin="0,7,0,0" Visibility="Visible">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="USADOS" Foreground="#64748B" FontFamily="Segoe UI" FontSize="8.5" FontWeight="Bold"/>
-                            <TextBlock x:Name="UsedTokensLabel" Text="0" Foreground="#F1F5F9" FontFamily="Segoe UI" FontSize="12" FontWeight="Bold"/>
-                        </StackPanel>
-                        <Rectangle Grid.Column="1" Width="1" Fill="#22FFFFFF" Margin="8,2"/>
-                        <StackPanel Grid.Column="2" HorizontalAlignment="Right">
-                            <TextBlock Text="FALTAN" Foreground="#64748B" FontFamily="Segoe UI" FontSize="8.5" FontWeight="Bold" HorizontalAlignment="Right"/>
-                            <TextBlock x:Name="RemTokensLabel" Text="--" Foreground="#7DD3FC" FontFamily="Segoe UI" FontSize="12" FontWeight="Bold" HorizontalAlignment="Right"/>
-                        </StackPanel>
-                    </Grid>
+                    </StackPanel>
                 </StackPanel>
             </Border>
         </StackPanel>
@@ -1338,6 +1467,7 @@ function Play-Sfx([string]$kind) {
 $reader = New-Object System.Xml.XmlNodeReader $xaml
 $script:Window = [Windows.Markup.XamlReader]::Load($reader)
 
+$MainStack         = $script:Window.FindName("MainStack")
 $BubbleBorder      = $script:Window.FindName("BubbleBorder")
 $BubbleText        = $script:Window.FindName("BubbleText")
 $PetStage          = $script:Window.FindName("PetStage")
@@ -1348,11 +1478,13 @@ $PetSquashTransform = $script:Window.FindName("PetSquashTransform")
 $PetTiltTransform  = $script:Window.FindName("PetTiltTransform")
 $PetBobTransform   = $script:Window.FindName("PetBobTransform")
 $FxCanvas          = $script:Window.FindName("FxCanvas")
+$DeltaBadge        = $script:Window.FindName("DeltaBadge")
 $DeltaFloatText    = $script:Window.FindName("DeltaFloatText")
 $ZzzText           = $script:Window.FindName("ZzzText")
 $ZzzTransform      = $script:Window.FindName("ZzzTransform")
 $QuotaWidget       = $script:Window.FindName("QuotaWidget")
-$QuotaDot          = $script:Window.FindName("QuotaDot")
+$BarTrackBorder    = $script:Window.FindName("BarTrackBorder")
+$BarGlow           = $script:Window.FindName("BarGlow")
 $PctLabel          = $script:Window.FindName("PctLabel")
 $ResetLabel        = $script:Window.FindName("ResetLabel")
 $BarFillCol        = $script:Window.FindName("BarFillCol")
@@ -1361,6 +1493,13 @@ $BarFill           = $script:Window.FindName("BarFill")
 $DetailRow         = $script:Window.FindName("DetailRow")
 $UsedTokensLabel   = $script:Window.FindName("UsedTokensLabel")
 $RemTokensLabel    = $script:Window.FindName("RemTokensLabel")
+$ModelBadgeLabel   = $script:Window.FindName("ModelBadgeLabel")
+$TurnsDetailLabel  = $script:Window.FindName("TurnsDetailLabel")
+$InputDetailLabel  = $script:Window.FindName("InputDetailLabel")
+$OutputDetailLabel = $script:Window.FindName("OutputDetailLabel")
+$CacheDetailLabel  = $script:Window.FindName("CacheDetailLabel")
+$ChatDetailLabel   = $script:Window.FindName("ChatDetailLabel")
+$AvgDetailLabel    = $script:Window.FindName("AvgDetailLabel")
 
 # --- Native Engine Instance ---
 $script:Engine = New-Object PetNativeEngine
@@ -1372,6 +1511,7 @@ $script:Engine.BobTransform  = $PetBobTransform
 $script:Engine.FxCanvas      = $FxCanvas
 $script:Engine.ZzzText       = $ZzzText
 $script:Engine.ZzzTransform  = $ZzzTransform
+$script:Engine.DeltaBadge    = $DeltaBadge
 $script:Engine.DeltaText     = $DeltaFloatText
 $script:Engine.BubbleBorder  = $BubbleBorder
 $script:Engine.SoundEnabled  = $script:State.sound
@@ -1379,14 +1519,26 @@ $script:Engine.WalkEnabled   = $script:State.walk
 $script:Engine.PhysicsEnabled = $script:State.physics
 $script:Engine.ConfigurePoller($BrainDir, $LsAddress, $CsrfToken)
 
-# --- Drawing Helpers ---
+# --- Drawing Helpers (v2 HD Gradients & Glossy Highlights) ---
 $script:BrushConverter = New-Object System.Windows.Media.BrushConverter
 function Brush([string]$hex) { return $script:BrushConverter.ConvertFromString($hex) }
+function ColorOf([string]$hex) { return [System.Windows.Media.ColorConverter]::ConvertFromString($hex) }
+
+function Grad([string]$c1, [string]$c2, [double]$x1 = 0, [double]$y1 = 0, [double]$x2 = 0, [double]$y2 = 1) {
+    $b = New-Object System.Windows.Media.LinearGradientBrush((ColorOf $c1), (ColorOf $c2), (New-Object System.Windows.Point($x1,$y1)), (New-Object System.Windows.Point($x2,$y2)))
+    return $b
+}
+
+function Resolve-Brush($val) {
+    if ($null -eq $val) { return $null }
+    if ($val -is [System.Windows.Media.Brush]) { return $val }
+    return (Brush ([string]$val))
+}
 
 function Add-Ellipse($canvas, $x, $y, $w, $h, $fill, $stroke = $null, $strokeW = 0, $opacity = 1.0) {
     $el = New-Object System.Windows.Shapes.Ellipse
-    $el.Width = $w; $el.Height = $h; $el.Fill = Brush $fill
-    if ($stroke) { $el.Stroke = Brush $stroke; $el.StrokeThickness = $strokeW }
+    $el.Width = $w; $el.Height = $h; $el.Fill = Resolve-Brush $fill
+    if ($stroke) { $el.Stroke = Resolve-Brush $stroke; $el.StrokeThickness = $strokeW }
     $el.Opacity = $opacity
     [System.Windows.Controls.Canvas]::SetLeft($el, $x)
     [System.Windows.Controls.Canvas]::SetTop($el, $y)
@@ -1396,8 +1548,8 @@ function Add-Ellipse($canvas, $x, $y, $w, $h, $fill, $stroke = $null, $strokeW =
 
 function Add-Rect($canvas, $x, $y, $w, $h, $rx, $fill, $stroke = $null, $strokeW = 0, $opacity = 1.0) {
     $r = New-Object System.Windows.Shapes.Rectangle
-    $r.Width = $w; $r.Height = $h; $r.RadiusX = $rx; $r.RadiusY = $rx; $r.Fill = Brush $fill
-    if ($stroke) { $r.Stroke = Brush $stroke; $r.StrokeThickness = $strokeW }
+    $r.Width = $w; $r.Height = $h; $r.RadiusX = $rx; $r.RadiusY = $rx; $r.Fill = Resolve-Brush $fill
+    if ($stroke) { $r.Stroke = Resolve-Brush $stroke; $r.StrokeThickness = $strokeW }
     $r.Opacity = $opacity
     [System.Windows.Controls.Canvas]::SetLeft($r, $x)
     [System.Windows.Controls.Canvas]::SetTop($r, $y)
@@ -1408,9 +1560,9 @@ function Add-Rect($canvas, $x, $y, $w, $h, $rx, $fill, $stroke = $null, $strokeW
 function Add-Path($canvas, [string]$data, $fill = $null, $stroke = $null, $strokeW = 2.5, $opacity = 1.0) {
     $p = New-Object System.Windows.Shapes.Path
     $p.Data = [System.Windows.Media.Geometry]::Parse($data)
-    if ($fill) { $p.Fill = Brush $fill }
+    if ($fill) { $p.Fill = Resolve-Brush $fill }
     if ($stroke) {
-        $p.Stroke = Brush $stroke; $p.StrokeThickness = $strokeW
+        $p.Stroke = Resolve-Brush $stroke; $p.StrokeThickness = $strokeW
         $p.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
         $p.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
         $p.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
@@ -1426,6 +1578,7 @@ $script:EyesHappy    = @()
 $script:EyesPanic    = @()
 $script:EyesAngry    = @()
 $script:EyesScared   = @()
+$script:MouthNormal  = @()
 $script:SparkleGroup = @()
 $script:SweatDrop    = $null
 
@@ -1467,29 +1620,33 @@ function Draw-Accessory([string]$accId, [string]$petId) {
     $hatY = if ($petId -eq "fantasma") { -10 } elseif ($petId -eq "capibara") { -2 } else { 0 }
     switch ($accId) {
         "lentes" {
-            Add-Rect $PetCanvas 39 54 27 16 4 "#111827" "#E2E8F0" 1.8 | Out-Null
-            Add-Rect $PetCanvas 74 54 27 16 4 "#111827" "#E2E8F0" 1.8 | Out-Null
-            Add-Path $PetCanvas "M 66 59 L 74 59 M 28 58 L 39 59 M 101 59 L 112 58" $null "#E2E8F0" 2.2 | Out-Null
-            Add-Path $PetCanvas "M 43 66 L 51 57 M 78 66 L 86 57" $null "#77FFFFFF" 2.2 | Out-Null
+            $lensGrad = Grad "#1E293B" "#020617" 0 0 1 1
+            Add-Rect $PetCanvas 38 53 28 17 5 $lensGrad "#E2E8F0" 2.0 | Out-Null
+            Add-Rect $PetCanvas 74 53 28 17 5 $lensGrad "#E2E8F0" 2.0 | Out-Null
+            Add-Path $PetCanvas "M 66 59 L 74 59 M 27 58 L 38 59 M 102 59 L 113 58" $null "#E2E8F0" 2.2 | Out-Null
+            Add-Path $PetCanvas "M 42 66 L 51 56 M 47 67 L 54 59 M 78 66 L 87 56 M 83 67 L 90 59" $null "#88FFFFFF" 2.0 | Out-Null
         }
         "corona" {
-            $y = 14 + $hatY
-            Add-Path $PetCanvas "M 48 $($y+22) L 44 $($y+4) L 58 $($y+13) L 70 $($y) L 82 $($y+13) L 96 $($y+4) L 92 $($y+22) Z" "#FACC15" "#854D0E" 2.2 | Out-Null
-            Add-Ellipse $PetCanvas 66 ($y+11) 8 8 "#EF4444" "#854D0E" 1.2 | Out-Null
-            Add-Ellipse $PetCanvas 52 ($y+13) 6 6 "#38BDF8" "#854D0E" 1.0 | Out-Null
-            Add-Ellipse $PetCanvas 82 ($y+13) 6 6 "#38BDF8" "#854D0E" 1.0 | Out-Null
+            $y = 13 + $hatY
+            $gold = Grad "#FEF08A" "#D97706" 0 0 0 1
+            Add-Path $PetCanvas "M 47 $($y+23) L 43 $($y+4) L 58 $($y+13) L 70 $($y) L 82 $($y+13) L 97 $($y+4) L 93 $($y+23) Z" $gold "#78350F" 2.2 | Out-Null
+            Add-Ellipse $PetCanvas 66 ($y+11) 8 8 (Grad "#FCA5A5" "#DC2626") "#78350F" 1.2 | Out-Null
+            Add-Ellipse $PetCanvas 52 ($y+13) 6 6 (Grad "#7DD3FC" "#0284C7") "#78350F" 1.0 | Out-Null
+            Add-Ellipse $PetCanvas 82 ($y+13) 6 6 (Grad "#7DD3FC" "#0284C7") "#78350F" 1.0 | Out-Null
         }
         "audifonos" {
-            Add-Path $PetCanvas "M 24 68 C 22 24 118 24 116 68" $null "#334155" 5.5 | Out-Null
-            Add-Path $PetCanvas "M 24 68 C 22 24 118 24 116 68" $null "#38BDF8" 2.0 | Out-Null
-            Add-Rect $PetCanvas 14 54 14 28 6 "#1E293B" "#38BDF8" 2.2 | Out-Null
-            Add-Rect $PetCanvas 112 54 14 28 6 "#1E293B" "#38BDF8" 2.2 | Out-Null
+            Add-Path $PetCanvas "M 23 68 C 21 22 119 22 117 68" $null "#1E293B" 6.0 | Out-Null
+            Add-Path $PetCanvas "M 23 68 C 21 22 119 22 117 68" $null "#38BDF8" 2.2 | Out-Null
+            Add-Rect $PetCanvas 13 53 15 29 6 (Grad "#334155" "#0F172A") "#38BDF8" 2.2 | Out-Null
+            Add-Rect $PetCanvas 112 53 15 29 6 (Grad "#334155" "#0F172A") "#38BDF8" 2.2 | Out-Null
+            Add-Rect $PetCanvas 17 59 5 17 2.5 "#38BDF8" $null 0 0.7 | Out-Null
+            Add-Rect $PetCanvas 118 59 5 17 2.5 "#38BDF8" $null 0 0.7 | Out-Null
         }
         "gorrito" {
-            $y = 6 + $hatY
-            Add-Path $PetCanvas "M 50 $($y+30) L 70 $($y) L 90 $($y+30) Z" "#EC4899" "#831843" 2.2 | Out-Null
-            Add-Path $PetCanvas "M 56 $($y+21) L 84 $($y+21) M 62 $($y+12) L 78 $($y+12)" $null "#FDE047" 2.5 | Out-Null
-            Add-Ellipse $PetCanvas 64 ($y-6) 12 12 "#38BDF8" "#0369A1" 1.8 | Out-Null
+            $y = 5 + $hatY
+            Add-Path $PetCanvas "M 50 $($y+31) L 70 $($y) L 90 $($y+31) Z" (Grad "#F472B6" "#BE185D") "#831843" 2.2 | Out-Null
+            Add-Path $PetCanvas "M 56 $($y+22) L 84 $($y+22) M 62 $($y+13) L 78 $($y+13)" $null "#FDE047" 2.8 | Out-Null
+            Add-Ellipse $PetCanvas 64 ($y-6) 12 12 (Grad "#7DD3FC" "#0284C7") "#0369A1" 1.8 | Out-Null
         }
     }
 }
@@ -1502,6 +1659,7 @@ function Draw-Mascot([string]$petId) {
     $script:EyesPanic    = @()
     $script:EyesAngry    = @()
     $script:EyesScared   = @()
+    $script:MouthNormal  = @()
     $script:SparkleGroup = @()
     $script:SweatDrop    = $null
     $script:Engine.ExtraAnimEl = $null
@@ -1536,136 +1694,210 @@ function Draw-Mascot([string]$petId) {
 
     switch ($petId) {
         "gato" {
-            $tail = Add-Path $PetCanvas "M 102 104 Q 128 96 124 72 Q 122 62 114 66" $null "#FF9F5A" 9
+            $fur = Grad "#FFB76B" "#F97316" 0 0 0 1
+            $belly = Grad "#FFFBEB" "#FDE68A" 0 0 0 1
+            $earPink = Grad "#FBCFE8" "#F472B6" 0 0 0 1
+            $ink = "#3B1D36"
+
+            # Plush striped wagging tail
+            $tail = Add-Path $PetCanvas "M 102 104 Q 130 95 125 68 Q 122 58 113 64" $null $fur 10.5
             $tailT.CenterX = 102; $tailT.CenterY = 104
             $tail.RenderTransform = $tailT
             $script:Engine.ExtraAnimEl = $tail
-            Add-Path $PetCanvas "M 32 52 L 38 18 L 60 40 Z" "#FF9F5A" "#2D1B3D" 3 | Out-Null
-            Add-Path $PetCanvas "M 108 52 L 102 18 L 80 40 Z" "#FF9F5A" "#2D1B3D" 3 | Out-Null
-            Add-Path $PetCanvas "M 38 46 L 42 27 L 54 40 Z" "#FFD1DC" | Out-Null
-            Add-Path $PetCanvas "M 102 46 L 98 27 L 86 40 Z" "#FFD1DC" | Out-Null
-            Add-Rect $PetCanvas 24 38 92 82 38 "#FF9F5A" "#2D1B3D" 3 | Out-Null
-            Add-Ellipse $PetCanvas 42 78 56 36 "#FFF3E0" | Out-Null
-            Add-Path $PetCanvas "M 64 41 L 64 51 M 70 40 L 70 53 M 76 41 L 76 51" $null "#D96B27" 3 | Out-Null
-            Add-Ellipse $PetCanvas 32 72 13 8 "#FF6B8B" $null 0 0.55 | Out-Null
-            Add-Ellipse $PetCanvas 95 72 13 8 "#FF6B8B" $null 0 0.55 | Out-Null
-            Add-Path $PetCanvas "M 14 68 L 30 70 M 14 76 L 30 75 M 110 70 L 126 68 M 110 75 L 126 76" $null "#2D1B3D" 2.2 | Out-Null
-            Add-Path $PetCanvas "M 66 72 L 74 72 L 70 76 Z" "#FF6B8B" | Out-Null
-            Add-Path $PetCanvas "M 62 77 Q 66 82 70 77 Q 74 82 78 77" $null "#2D1B3D" 2.6 | Out-Null
-            $lp = Add-Ellipse $PetCanvas 42 110 18 12 "#FFF3E0" "#2D1B3D" 2.5
-            $rp = Add-Ellipse $PetCanvas 80 110 18 12 "#FFF3E0" "#2D1B3D" 2.5
+            $ts = Add-Path $PetCanvas "M 118 85 L 125 81 M 119 72 L 126 70" $null "#C2410C" 3.2
+            $ts.RenderTransform = $tailT
+
+            # Pointy ears with pink inner gradient
+            Add-Path $PetCanvas "M 30 53 L 36 16 L 61 39 Z" $fur $ink 2.8 | Out-Null
+            Add-Path $PetCanvas "M 110 53 L 104 16 L 79 39 Z" $fur $ink 2.8 | Out-Null
+            Add-Path $PetCanvas "M 37 46 L 41 26 L 54 40 Z" $earPink | Out-Null
+            Add-Path $PetCanvas "M 103 46 L 99 26 L 86 40 Z" $earPink | Out-Null
+
+            # Soft rounded body + glossy top highlight
+            Add-Rect $PetCanvas 23 37 94 83 39 $fur $ink 2.8 | Out-Null
+            Add-Ellipse $PetCanvas 42 42 56 14 "#44FFFFFF" | Out-Null
+            Add-Ellipse $PetCanvas 42 79 56 36 $belly | Out-Null
+
+            # Tabby forehead stripes
+            Add-Path $PetCanvas "M 63 40 L 63 50 M 70 39 L 70 53 M 77 40 L 77 50" $null "#C2410C" 3.2 | Out-Null
+            # Rosy blush
+            Add-Ellipse $PetCanvas 31 72 14 8 "#FB7185" $null 0 0.55 | Out-Null
+            Add-Ellipse $PetCanvas 95 72 14 8 "#FB7185" $null 0 0.55 | Out-Null
+            # Whiskers
+            Add-Path $PetCanvas "M 13 67 L 29 70 M 12 76 L 29 75 M 111 70 L 127 67 M 111 75 L 128 76" $null $ink 2.2 | Out-Null
+            # Cute pink nose & w mouth
+            Add-Path $PetCanvas "M 66 71 L 74 71 L 70 76 Z" "#F472B6" $ink 1.2 | Out-Null
+            $script:MouthNormal += Add-Path $PetCanvas "M 61 77 Q 65.5 83 70 77 Q 74.5 83 79 77" $null $ink 2.6
+
+            # Animated paws
+            $lp = Add-Ellipse $PetCanvas 41 110 19 12 $belly $ink 2.5
+            $rp = Add-Ellipse $PetCanvas 80 110 19 12 $belly $ink 2.5
             $lp.RenderTransform = $leftT; $rp.RenderTransform = $rightT
-            $script:EyesNormal += Add-Ellipse $PetCanvas 46 60 11 11 "#2D1B3D"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 83 60 11 11 "#2D1B3D"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 48 62 4 4 "#FFFFFF"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 85 62 4 4 "#FFFFFF"
-            $script:EyesBlink  += Add-Path $PetCanvas "M 45 66 L 57 66 M 82 66 L 94 66" $null "#2D1B3D" 3
-            $script:EyesHappy  += Add-Path $PetCanvas "M 45 68 Q 51 59 57 68 M 82 68 Q 88 59 94 68" $null "#2D1B3D" 3
-            $script:EyesPanic  += Add-Path $PetCanvas "M 45 61 L 56 66 L 45 70 M 94 61 L 83 66 L 94 70" $null "#2D1B3D" 2.8
+
+            # Glossy eyes with double catchlights
+            $script:EyesNormal += Add-Ellipse $PetCanvas 45 59 12 12 $ink
+            $script:EyesNormal += Add-Ellipse $PetCanvas 83 59 12 12 $ink
+            $script:EyesNormal += Add-Ellipse $PetCanvas 47 61 4.5 4.5 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 85 61 4.5 4.5 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 52 67 2 2 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 90 67 2 2 "#FFFFFF"
+            $script:EyesBlink  += Add-Path $PetCanvas "M 45 66 L 57 66 M 83 66 L 95 66" $null $ink 3
+            $script:EyesHappy  += Add-Path $PetCanvas "M 44 68 Q 51 58 58 68 M 82 68 Q 89 58 96 68" $null $ink 3
+            $script:EyesPanic  += Add-Path $PetCanvas "M 45 60 L 56 66 L 45 71 M 95 60 L 84 66 L 95 71" $null $ink 2.8
         }
         "robot" {
-            $ant = Add-Path $PetCanvas "M 70 36 L 70 18" $null "#64748B" 4
+            $metal = Grad "#F8FAFC" "#CBD5E1" 0 0 0 1
+            $cyan  = Grad "#22D3EE" "#0891B2" 0 0 0 1
+            $visor = Grad "#1E293B" "#020617" 0 0 1 1
+            $ink   = "#0F172A"
+
+            # Oscillating glowing antenna
+            $ant = Add-Path $PetCanvas "M 70 36 L 70 17" $null "#64748B" 4.2
             $tailT.CenterX = 70; $tailT.CenterY = 36
             $ant.RenderTransform = $tailT
-            $orb = Add-Ellipse $PetCanvas 62 10 16 16 "#00F5D4" "#0F172A" 2.5
+            $orb = Add-Ellipse $PetCanvas 61 8 18 18 (Grad "#67E8F9" "#06B6D4") $ink 2.4
             $orb.RenderTransform = $tailT
             $script:Engine.ExtraAnimEl = $orb
-            Add-Rect $PetCanvas 16 62 12 24 5 "#00D2D3" "#0F172A" 2.5 | Out-Null
-            Add-Rect $PetCanvas 112 62 12 24 5 "#00D2D3" "#0F172A" 2.5 | Out-Null
-            Add-Rect $PetCanvas 24 34 92 78 24 "#E2F1F8" "#0F172A" 3 | Out-Null
-            Add-Rect $PetCanvas 34 46 72 44 14 "#111827" "#00D2D3" 2 | Out-Null
-            Add-Rect $PetCanvas 48 96 44 10 5 "#1E293B" | Out-Null
-            Add-Ellipse $PetCanvas 54 98 6 6 "#38BDF8" | Out-Null
-            Add-Ellipse $PetCanvas 67 98 6 6 "#34D399" | Out-Null
-            Add-Ellipse $PetCanvas 80 98 6 6 "#F472B6" | Out-Null
-            $lp = Add-Rect $PetCanvas 42 110 18 11 5 "#94A3B8" "#0F172A" 2.5
-            $rp = Add-Rect $PetCanvas 80 110 18 11 5 "#94A3B8" "#0F172A" 2.5
+            $orbHi = Add-Ellipse $PetCanvas 65 11 5 5 "#FFFFFF" $null 0 0.8
+            $orbHi.RenderTransform = $tailT
+
+            # Side ear modules
+            Add-Rect $PetCanvas 15 61 13 26 5 $cyan $ink 2.4 | Out-Null
+            Add-Rect $PetCanvas 112 61 13 26 5 $cyan $ink 2.4 | Out-Null
+            # Pearl metallic chassis + specular sheen
+            Add-Rect $PetCanvas 23 33 94 80 26 $metal $ink 2.8 | Out-Null
+            Add-Ellipse $PetCanvas 38 37 64 10 "#88FFFFFF" | Out-Null
+            # Glossy dark visor + glass streak
+            Add-Rect $PetCanvas 33 45 74 46 15 $visor "#22D3EE" 2.2 | Out-Null
+            Add-Path $PetCanvas "M 42 52 L 54 48 M 40 60 L 60 52" $null "#28FFFFFF" 3.2 | Out-Null
+            # Chest status core
+            Add-Rect $PetCanvas 47 96 46 11 5.5 "#0F172A" "#334155" 1.2 | Out-Null
+            Add-Ellipse $PetCanvas 53 98.5 6 6 "#38BDF8" | Out-Null
+            Add-Ellipse $PetCanvas 67 98.5 6 6 "#34D399" | Out-Null
+            Add-Ellipse $PetCanvas 81 98.5 6 6 "#F472B6" | Out-Null
+
+            # Animated robotic feet
+            $lp = Add-Rect $PetCanvas 41 110 19 11 5 (Grad "#CBD5E1" "#64748B") $ink 2.4
+            $rp = Add-Rect $PetCanvas 80 110 19 11 5 (Grad "#CBD5E1" "#64748B") $ink 2.4
             $lp.RenderTransform = $leftT; $rp.RenderTransform = $rightT
-            Add-Path $PetCanvas "M 62 77 Q 70 83 78 77" $null "#00F5D4" 2.5 | Out-Null
-            $script:EyesNormal += Add-Rect $PetCanvas 47 58 13 13 6 "#00F5D4"
-            $script:EyesNormal += Add-Rect $PetCanvas 80 58 13 13 6 "#00F5D4"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 50 60 4 4 "#FFFFFF"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 83 60 4 4 "#FFFFFF"
-            $script:EyesBlink  += Add-Path $PetCanvas "M 46 65 L 60 65 M 79 65 L 93 65" $null "#00F5D4" 3.2
-            $script:EyesHappy  += Add-Path $PetCanvas "M 46 67 Q 53 57 60 67 M 79 67 Q 86 57 93 67" $null "#34D399" 3.2
-            $script:EyesPanic  += Add-Path $PetCanvas "M 47 60 L 58 65 L 47 70 M 92 60 L 81 65 L 92 70" $null "#F87171" 3.0
+
+            $script:MouthNormal += Add-Path $PetCanvas "M 61 77 Q 70 84 79 77" $null "#22D3EE" 2.6
+            $script:EyesNormal += Add-Rect $PetCanvas 46 57 14 14 7 (Grad "#A5F3FC" "#06B6D4")
+            $script:EyesNormal += Add-Rect $PetCanvas 80 57 14 14 7 (Grad "#A5F3FC" "#06B6D4")
+            $script:EyesNormal += Add-Ellipse $PetCanvas 49 59 4.5 4.5 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 83 59 4.5 4.5 "#FFFFFF"
+            $script:EyesBlink  += Add-Path $PetCanvas "M 45 65 L 61 65 M 79 65 L 95 65" $null "#22D3EE" 3.2
+            $script:EyesHappy  += Add-Path $PetCanvas "M 45 67 Q 53 56 61 67 M 79 67 Q 87 56 95 67" $null "#34D399" 3.2
+            $script:EyesPanic  += Add-Path $PetCanvas "M 46 59 L 58 65 L 46 71 M 94 59 L 82 65 L 94 71" $null "#F87171" 3.0
         }
         "fantasma" {
-            Add-Ellipse $PetCanvas 22 24 96 96 "#33B39DDB" | Out-Null
-            Add-Path $PetCanvas "M 30 74 C 30 34 46 22 70 22 C 94 22 110 34 110 74 L 110 108 Q 100 120 90 108 Q 80 98 70 108 Q 60 120 50 108 Q 40 98 30 108 Z" "#F3E8FF" "#5B21B6" 3 | Out-Null
-            $la = Add-Path $PetCanvas "M 30 72 Q 16 68 20 80 Q 24 88 32 84" "#F3E8FF" "#5B21B6" 2.8
-            $ra = Add-Path $PetCanvas "M 110 72 Q 124 68 120 80 Q 116 88 108 84" "#F3E8FF" "#5B21B6" 2.8
+            $ghostGrad = Grad "#FFFFFF" "#C4B5FD" 0 0 0 1
+            $ink = "#4C1D95"
+
+            # Ethereal soft outer halo
+            Add-Ellipse $PetCanvas 20 22 100 100 "#28C4B5FD" | Out-Null
+            # Sculpted translucent ghost body
+            Add-Path $PetCanvas "M 29 74 C 29 32 45 20 70 20 C 95 20 111 32 111 74 L 111 108 Q 100 121 90 108 Q 80 97 70 108 Q 60 121 50 108 Q 40 97 29 108 Z" $ghostGrad $ink 2.8 0.96 | Out-Null
+            Add-Ellipse $PetCanvas 46 27 48 12 "#77FFFFFF" | Out-Null
+
+            $la = Add-Path $PetCanvas "M 29 72 Q 15 68 19 80 Q 23 89 32 84" $ghostGrad $ink 2.6
+            $ra = Add-Path $PetCanvas "M 111 72 Q 125 68 121 80 Q 117 89 108 84" $ghostGrad $ink 2.6
             $la.RenderTransform = $leftT; $ra.RenderTransform = $rightT
-            $star = Add-Path $PetCanvas "M 116 32 L 118 37 L 123 39 L 118 41 L 116 46 L 114 41 L 109 39 L 114 37 Z" "#FDE047"
-            $tailT.CenterX = 116; $tailT.CenterY = 39
+
+            $star = Add-Path $PetCanvas "M 116 30 L 118.5 36 L 124.5 38.5 L 118.5 41 L 116 47 L 113.5 41 L 107.5 38.5 L 113.5 36 Z" (Grad "#FEF08A" "#F59E0B")
+            $tailT.CenterX = 116; $tailT.CenterY = 38.5
             $star.RenderTransform = $tailT
             $script:Engine.ExtraAnimEl = $star
-            Add-Ellipse $PetCanvas 38 72 13 8 "#F472B6" $null 0 0.55 | Out-Null
-            Add-Ellipse $PetCanvas 89 72 13 8 "#F472B6" $null 0 0.55 | Out-Null
-            Add-Path $PetCanvas "M 64 74 Q 70 81 76 74" $null "#4C1D95" 2.8 | Out-Null
-            $script:EyesNormal += Add-Ellipse $PetCanvas 48 56 12 14 "#3B0764"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 80 56 12 14 "#3B0764"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 51 59 4.5 4.5 "#FFFFFF"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 83 59 4.5 4.5 "#FFFFFF"
-            $script:EyesBlink  += Add-Path $PetCanvas "M 48 64 L 60 64 M 80 64 L 92 64" $null "#3B0764" 3
-            $script:EyesHappy  += Add-Path $PetCanvas "M 47 66 Q 54 56 61 66 M 79 66 Q 86 56 93 66" $null "#3B0764" 3
-            $script:EyesPanic  += Add-Path $PetCanvas "M 48 59 L 59 64 L 48 69 M 92 59 L 81 64 L 92 69" $null "#3B0764" 2.8
+
+            Add-Ellipse $PetCanvas 37 72 14 8 "#F472B6" $null 0 0.55 | Out-Null
+            Add-Ellipse $PetCanvas 89 72 14 8 "#F472B6" $null 0 0.55 | Out-Null
+            $script:MouthNormal += Add-Path $PetCanvas "M 64 74 Q 70 81 76 74" $null $ink 2.8
+            $script:EyesNormal += Add-Ellipse $PetCanvas 47 55 13 15 "#2E1065"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 80 55 13 15 "#2E1065"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 50 58 4.8 4.8 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 83 58 4.8 4.8 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 55 65 2.2 2.2 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 88 65 2.2 2.2 "#FFFFFF"
+            $script:EyesBlink  += Add-Path $PetCanvas "M 47 64 L 60 64 M 80 64 L 93 64" $null "#2E1065" 3
+            $script:EyesHappy  += Add-Path $PetCanvas "M 46 66 Q 53.5 55 61 66 M 79 66 Q 86.5 55 94 66" $null "#2E1065" 3
+            $script:EyesPanic  += Add-Path $PetCanvas "M 47 58 L 59 64 L 47 70 M 93 58 L 81 64 L 93 70" $null "#2E1065" 2.8
         }
         "capibara" {
-            Add-Ellipse $PetCanvas 30 40 16 16 "#9C6B43" "#3E2723" 2.8 | Out-Null
-            Add-Ellipse $PetCanvas 94 40 16 16 "#9C6B43" "#3E2723" 2.8 | Out-Null
-            Add-Rect $PetCanvas 22 44 96 74 34 "#B88456" "#3E2723" 3 | Out-Null
-            Add-Ellipse $PetCanvas 44 86 52 28 "#D7A97C" | Out-Null
-            Add-Rect $PetCanvas 46 66 48 26 12 "#9C6B43" "#3E2723" 2 | Out-Null
-            Add-Path $PetCanvas "M 64 72 L 76 72 M 70 72 L 70 80 M 64 81 Q 70 85 76 81" $null "#3E2723" 2.5 | Out-Null
-            Add-Ellipse $PetCanvas 30 74 12 7 "#FF8A80" $null 0 0.55 | Out-Null
-            Add-Ellipse $PetCanvas 98 74 12 7 "#FF8A80" $null 0 0.55 | Out-Null
-            $lp = Add-Ellipse $PetCanvas 38 110 18 11 "#8D5E3C" "#3E2723" 2.5
-            $rp = Add-Ellipse $PetCanvas 84 110 18 11 "#8D5E3C" "#3E2723" 2.5
+            $capiFur = Grad "#D49B6A" "#9C663B" 0 0 0 1
+            $snout   = Grad "#A66E43" "#7C4D2B" 0 0 0 1
+            $ink     = "#3E2212"
+
+            Add-Ellipse $PetCanvas 29 39 17 17 $snout $ink 2.6 | Out-Null
+            Add-Ellipse $PetCanvas 94 39 17 17 $snout $ink 2.6 | Out-Null
+            Add-Rect $PetCanvas 21 43 98 76 36 $capiFur $ink 2.8 | Out-Null
+            Add-Ellipse $PetCanvas 42 47 56 12 "#38FFFFFF" | Out-Null
+            Add-Ellipse $PetCanvas 43 86 54 29 (Grad "#E8C39E" "#C99566") | Out-Null
+            Add-Rect $PetCanvas 45 65 50 27 13 $snout $ink 2.2 | Out-Null
+            Add-Path $PetCanvas "M 64 71 L 76 71 M 70 71 L 70 80" $null $ink 2.5 | Out-Null
+            $script:MouthNormal += Add-Path $PetCanvas "M 64 81 Q 70 85 76 81" $null $ink 2.5
+            Add-Ellipse $PetCanvas 29 74 13 7.5 "#FB7185" $null 0 0.55 | Out-Null
+            Add-Ellipse $PetCanvas 98 74 13 7.5 "#FB7185" $null 0 0.55 | Out-Null
+
+            $lp = Add-Ellipse $PetCanvas 37 110 19 11 $snout $ink 2.5
+            $rp = Add-Ellipse $PetCanvas 84 110 19 11 $snout $ink 2.5
             $lp.RenderTransform = $leftT; $rp.RenderTransform = $rightT
+
             if ($script:State.accessory -eq "ninguno" -or $script:State.accessory -eq "lentes") {
                 $tailT.CenterX = 70; $tailT.CenterY = 44
-                $or = Add-Ellipse $PetCanvas 57 22 26 24 "#FF8C00" "#5D2E0C" 2.5
+                $or = Add-Ellipse $PetCanvas 56 21 28 25 (Grad "#FDBA74" "#EA580C") "#5D2E0C" 2.4
                 $or.RenderTransform = $tailT
                 $script:Engine.ExtraAnimEl = $or
-                $hi = Add-Ellipse $PetCanvas 62 26 7 5 "#FFB74D"
+                $hi = Add-Ellipse $PetCanvas 62 25 8 5 "#99FFFFFF"
                 $hi.RenderTransform = $tailT
-                $lf = Add-Path $PetCanvas "M 70 23 Q 78 13 84 18 Q 78 24 70 23 Z" "#4CAF50" "#1B5E20" 1.8
+                $lf = Add-Path $PetCanvas "M 70 22 Q 79 11 86 17 Q 79 24 70 22 Z" (Grad "#4ADE80" "#16A34A") "#14532D" 1.8
                 $lf.RenderTransform = $tailT
             }
-            $script:EyesNormal += Add-Path $PetCanvas "M 42 60 L 56 60 M 84 60 L 98 60" $null "#3E2723" 3.2
-            $script:EyesNormal += Add-Ellipse $PetCanvas 46 60 6 5 "#3E2723"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 88 60 6 5 "#3E2723"
-            $script:EyesBlink  += Add-Path $PetCanvas "M 42 62 L 56 62 M 84 62 L 98 62" $null "#3E2723" 3
-            $script:EyesHappy  += Add-Path $PetCanvas "M 42 64 Q 49 55 56 64 M 84 64 Q 91 55 98 64" $null "#3E2723" 3
-            $script:EyesPanic  += Add-Path $PetCanvas "M 43 57 L 54 61 L 43 65 M 97 57 L 86 61 L 97 65" $null "#3E2723" 2.8
+            $script:EyesNormal += Add-Path $PetCanvas "M 41 59 L 56 59 M 84 59 L 99 59" $null $ink 3.2
+            $script:EyesNormal += Add-Ellipse $PetCanvas 45 59 6.5 5.5 $ink
+            $script:EyesNormal += Add-Ellipse $PetCanvas 88 59 6.5 5.5 $ink
+            $script:EyesBlink  += Add-Path $PetCanvas "M 41 62 L 56 62 M 84 62 L 99 62" $null $ink 3
+            $script:EyesHappy  += Add-Path $PetCanvas "M 41 64 Q 48.5 54 56 64 M 84 64 Q 91.5 54 99 64" $null $ink 3
+            $script:EyesPanic  += Add-Path $PetCanvas "M 42 56 L 54 61 L 42 66 M 98 56 L 86 61 L 98 66" $null $ink 2.8
         }
         "ajolote" {
-            Add-Path $PetCanvas "M 28 52 Q 8 40 12 32 Q 20 34 32 46" "#FF5C93" "#6B1D3B" 2.5 | Out-Null
-            Add-Path $PetCanvas "M 24 64 Q 4 62 8 54 Q 18 54 28 60" "#FF5C93" "#6B1D3B" 2.5 | Out-Null
-            Add-Path $PetCanvas "M 28 76 Q 10 82 14 72 Q 22 70 32 72" "#FF5C93" "#6B1D3B" 2.5 | Out-Null
-            Add-Path $PetCanvas "M 112 52 Q 132 40 128 32 Q 120 34 108 46" "#FF5C93" "#6B1D3B" 2.5 | Out-Null
-            Add-Path $PetCanvas "M 116 64 Q 136 62 132 54 Q 122 54 112 60" "#FF5C93" "#6B1D3B" 2.5 | Out-Null
-            Add-Path $PetCanvas "M 112 76 Q 130 82 126 72 Q 118 70 108 72" "#FF5C93" "#6B1D3B" 2.5 | Out-Null
-            $tail = Add-Path $PetCanvas "M 104 102 Q 128 106 124 92 Q 116 86 106 94" "#FFA6C9" "#6B1D3B" 2.5
+            $axoBody = Grad "#FFD6EB" "#FF94C2" 0 0 0 1
+            $gillGrad = Grad "#FF5C93" "#E11D48" 0 0 1 1
+            $ink = "#6B1D3B"
+
+            # Lush coral external gills
+            Add-Path $PetCanvas "M 28 52 Q 7 39 11 30 Q 21 33 32 46" $gillGrad $ink 2.4 | Out-Null
+            Add-Path $PetCanvas "M 24 64 Q 3 62 7 53 Q 18 53 28 60" $gillGrad $ink 2.4 | Out-Null
+            Add-Path $PetCanvas "M 28 76 Q 9 83 13 72 Q 22 70 32 72" $gillGrad $ink 2.4 | Out-Null
+            Add-Path $PetCanvas "M 112 52 Q 133 39 129 30 Q 119 33 108 46" $gillGrad $ink 2.4 | Out-Null
+            Add-Path $PetCanvas "M 116 64 Q 137 62 133 53 Q 122 53 112 60" $gillGrad $ink 2.4 | Out-Null
+            Add-Path $PetCanvas "M 112 76 Q 131 83 127 72 Q 118 70 108 72" $gillGrad $ink 2.4 | Out-Null
+
+            $tail = Add-Path $PetCanvas "M 104 102 Q 130 107 125 91 Q 116 85 106 94" (Grad "#FFC2DF" "#FB7185") $ink 2.4
             $tailT.CenterX = 104; $tailT.CenterY = 98
             $tail.RenderTransform = $tailT
-            Add-Rect $PetCanvas 24 38 92 78 38 "#FFB7D5" "#6B1D3B" 3 | Out-Null
-            Add-Ellipse $PetCanvas 44 80 52 30 "#FFE4F0" | Out-Null
-            $script:Engine.ExtraAnimEl = Add-Ellipse $PetCanvas 106 20 13 13 "#667DD3FC" "#E0F2FE" 1.8
-            Add-Ellipse $PetCanvas 34 72 13 8 "#FF6B9D" $null 0 0.55 | Out-Null
-            Add-Ellipse $PetCanvas 93 72 13 8 "#FF6B9D" $null 0 0.55 | Out-Null
-            Add-Path $PetCanvas "M 54 74 Q 70 84 86 74" $null "#6B1D3B" 2.8 | Out-Null
-            $lp = Add-Ellipse $PetCanvas 42 108 16 11 "#FFA6C9" "#6B1D3B" 2.4
-            $rp = Add-Ellipse $PetCanvas 82 108 16 11 "#FFA6C9" "#6B1D3B" 2.4
+
+            Add-Rect $PetCanvas 23 37 94 80 39 $axoBody $ink 2.8 | Out-Null
+            Add-Ellipse $PetCanvas 42 42 56 12 "#55FFFFFF" | Out-Null
+            Add-Ellipse $PetCanvas 43 80 54 31 "#FFF0F7" | Out-Null
+
+            $script:Engine.ExtraAnimEl = Add-Ellipse $PetCanvas 106 18 14 14 "#667DD3FC" "#E0F2FE" 1.8
+            Add-Ellipse $PetCanvas 33 72 14 8 "#FB7185" $null 0 0.55 | Out-Null
+            Add-Ellipse $PetCanvas 93 72 14 8 "#FB7185" $null 0 0.55 | Out-Null
+            $script:MouthNormal += Add-Path $PetCanvas "M 53 74 Q 70 85 87 74" $null $ink 2.8
+
+            $lp = Add-Ellipse $PetCanvas 41 108 17 11 "#FFA6C9" $ink 2.4
+            $rp = Add-Ellipse $PetCanvas 82 108 17 11 "#FFA6C9" $ink 2.4
             $lp.RenderTransform = $leftT; $rp.RenderTransform = $rightT
-            $script:EyesNormal += Add-Ellipse $PetCanvas 46 58 10 10 "#2D1020"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 84 58 10 10 "#2D1020"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 48 60 3.5 3.5 "#FFFFFF"
-            $script:EyesNormal += Add-Ellipse $PetCanvas 86 60 3.5 3.5 "#FFFFFF"
+
+            $script:EyesNormal += Add-Ellipse $PetCanvas 45 57 11 11 "#2D1020"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 84 57 11 11 "#2D1020"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 47 59 4 4 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 86 59 4 4 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 52 64 2 2 "#FFFFFF"
+            $script:EyesNormal += Add-Ellipse $PetCanvas 91 64 2 2 "#FFFFFF"
             $script:EyesBlink  += Add-Path $PetCanvas "M 45 64 L 57 64 M 83 64 L 95 64" $null "#2D1020" 3
-            $script:EyesHappy  += Add-Path $PetCanvas "M 45 66 Q 51 57 57 66 M 83 66 Q 89 57 95 66" $null "#2D1020" 3
-            $script:EyesPanic  += Add-Path $PetCanvas "M 45 59 L 56 64 L 45 69 M 95 59 L 84 64 L 95 69" $null "#2D1020" 2.8
+            $script:EyesHappy  += Add-Path $PetCanvas "M 44 66 Q 51 56 58 66 M 82 66 Q 89 56 96 66" $null "#2D1020" 3
+            $script:EyesPanic  += Add-Path $PetCanvas "M 45 58 L 56 64 L 45 70 M 95 58 L 84 64 L 95 70" $null "#2D1020" 2.8
         }
     }
 
@@ -1697,7 +1929,7 @@ function Draw-Mascot([string]$petId) {
     # Shock/panic lines around head
     $script:EyesScared += Add-Path $PetCanvas "M 12 30 L 22 36 M 10 42 L 20 44 M 128 30 L 118 36 M 130 42 L 120 44" $null "#38BDF8" 2.6
 
-    $script:SweatDrop = Add-Path $PetCanvas "M 104 42 Q 110 52 104 56 Q 98 52 104 42 Z" "#38BDF8" "#0284C7" 1.5
+    $script:SweatDrop = Add-Path $PetCanvas "M 120 34 Q 125 43 120 47 Q 115 43 120 34 Z" "#38BDF8" "#0284C7" 1.4
     $script:SweatDrop.Visibility = [System.Windows.Visibility]::Collapsed
 
     $script:SparkleGroup += Add-Path $PetCanvas "M 18 22 L 20 27 L 25 29 L 20 31 L 18 36 L 16 31 L 11 29 L 16 27 Z" "#FDE047"
@@ -1713,6 +1945,7 @@ function Apply-Mood([string]$mood) {
     foreach ($e in $script:EyesPanic)  { $e.Visibility = if ($mood -eq "panic")  { "Visible" } else { "Collapsed" } }
     foreach ($e in $script:EyesAngry)  { $e.Visibility = if ($mood -eq "angry")  { "Visible" } else { "Collapsed" } }
     foreach ($e in $script:EyesScared) { $e.Visibility = if ($mood -eq "scared") { "Visible" } else { "Collapsed" } }
+    foreach ($m in $script:MouthNormal) { $m.Visibility = if ($mood -eq "scared") { "Collapsed" } else { "Visible" } }
     foreach ($sp in $script:SparkleGroup) { $sp.Visibility = if ($mood -eq "happy") { "Visible" } else { "Collapsed" } }
 }
 
@@ -1738,9 +1971,65 @@ function Apply-Scale([double]$newScale) {
     Save-State
 }
 
+$script:HudWin  = $null
+$script:HudHost = $null
+
+function Ensure-HudWindow {
+    if ($script:HudWin) { return }
+    [xml]$hx = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Token Pet HUD"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        SizeToContent="WidthAndHeight"
+        ResizeMode="NoResize">
+    <Grid x:Name="HudHost" Background="Transparent" Margin="8"/>
+</Window>
+"@
+    $hw = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $hx))
+    $script:HudHost = $hw.FindName("HudHost")
+    $wa = [System.Windows.SystemParameters]::WorkArea
+    if ($script:State.hudLeft -ge 0 -and $script:State.hudTop -ge 0) {
+        $hw.Left = [Math]::Max($wa.Left + 6, [Math]::Min($wa.Right - 220, $script:State.hudLeft))
+        $hw.Top  = [Math]::Max($wa.Top + 6, [Math]::Min($wa.Bottom - 80, $script:State.hudTop))
+    } else {
+        $hw.Left = [Math]::Max($wa.Left + 10, $wa.Right - 260)
+        $hw.Top  = [Math]::Max($wa.Top + 10, $wa.Bottom - 110)
+    }
+    $hw.Add_MouseRightButtonUp({ param($s,$e) $e.Handled = $true; try { Show-PetMenu } catch { } })
+    $script:HudWin = $hw
+}
+
 function Apply-UsageVisibility {
-    $QuotaWidget.Visibility = if ($script:State.hideHud) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
     $DetailRow.Visibility = if ($script:State.showUsage) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+    if ($script:State.hideHud) {
+        $QuotaWidget.Visibility = [System.Windows.Visibility]::Collapsed
+        if ($script:HudWin) { $script:HudWin.Hide() }
+        return
+    }
+    $QuotaWidget.Visibility = [System.Windows.Visibility]::Visible
+    if ($script:State.detachHud) {
+        Ensure-HudWindow
+        if ($QuotaWidget.Parent -eq $MainStack) {
+            $MainStack.Children.Remove($QuotaWidget)
+            [void]$script:HudHost.Children.Add($QuotaWidget)
+        }
+        $QuotaWidget.Margin = New-Object System.Windows.Thickness(0)
+        $script:HudWin.Topmost = $script:State.topmost
+        $script:HudWin.Show()
+    } else {
+        if ($script:HudHost -and $QuotaWidget.Parent -eq $script:HudHost) {
+            $script:HudHost.Children.Remove($QuotaWidget)
+            [void]$MainStack.Children.Add($QuotaWidget)
+        }
+        $QuotaWidget.Margin = New-Object System.Windows.Thickness(0, 7, 0, 0)
+        if ($script:HudWin) { $script:HudWin.Hide() }
+    }
 }
 
 function Switch-Pet([string]$petId, [bool]$playSound = $true) {
@@ -1795,6 +2084,7 @@ $script:MenuWin = $null
 $script:MenuPetBtns = @{}
 $script:MenuAccBtns = @{}
 $script:MenuSizeBtns = @{}
+$script:MenuSizeLabel = $null
 $script:MenuToggles = @{}
 $script:TrayIcon = $null
 
@@ -1826,20 +2116,20 @@ function New-PillButton([string]$label, [string]$tagVal, [scriptblock]$onClick) 
     $b.Content = $label
     $b.Tag = $tagVal
     $b.FontFamily = New-Object System.Windows.Media.FontFamily("Segoe UI")
-    $b.FontSize = 11
-    $b.BorderThickness = New-Object System.Windows.Thickness(1)
-    $b.Padding = New-Object System.Windows.Thickness(8, 4, 8, 4)
-    $b.Margin = New-Object System.Windows.Thickness(2)
+    $b.FontSize = 11.5
+    $b.BorderThickness = New-Object System.Windows.Thickness(1.8)
+    $b.Padding = New-Object System.Windows.Thickness(10, 5, 10, 5)
+    $b.Margin = New-Object System.Windows.Thickness(3)
     $b.Cursor = [System.Windows.Input.Cursors]::Hand
 
     [xml]$tplXml = @"
 <ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="Button">
-    <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+    <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="14" Padding="{TemplateBinding Padding}">
         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
     </Border>
     <ControlTemplate.Triggers>
         <Trigger Property="IsMouseOver" Value="True">
-            <Setter TargetName="Bd" Property="Opacity" Value="0.88"/>
+            <Setter TargetName="Bd" Property="Opacity" Value="0.90"/>
         </Trigger>
     </ControlTemplate.Triggers>
 </ControlTemplate>
@@ -1849,11 +2139,19 @@ function New-PillButton([string]$label, [string]$tagVal, [scriptblock]$onClick) 
     return $b
 }
 
-function Set-PillStyle($btn, [bool]$active, [string]$activeBg) {
+function Set-ColorfulPill($btn, [bool]$active, [string]$bgHex, [string]$fgHex) {
     $btn.FontWeight  = if ($active) { [System.Windows.FontWeights]::Bold } else { [System.Windows.FontWeights]::SemiBold }
-    $btn.Foreground  = if ($active) { Brush "#FFFFFF" } else { Brush "#CBD5E1" }
-    $btn.Background  = if ($active) { Brush $activeBg } else { Brush "#1E293B" }
-    $btn.BorderBrush = if ($active) { Brush "#66FFFFFF" } else { Brush "#22FFFFFF" }
+    $btn.Foreground  = Brush $fgHex
+    $btn.Background  = Brush $bgHex
+    $btn.Opacity     = if ($active) { 1.0 } else { 0.72 }
+    $btn.BorderBrush = if ($active) { Brush "#FFFFFF" } else { Brush "#33FFFFFF" }
+    if ($active) {
+        $glow = New-Object System.Windows.Media.Effects.DropShadowEffect
+        $glow.Color = ColorOf $bgHex; $glow.BlurRadius = 12; $glow.ShadowDepth = 0; $glow.Opacity = 0.85
+        $btn.Effect = $glow
+    } else {
+        $btn.Effect = $null
+    }
 }
 
 function New-ToggleRow([string]$key, [string]$label, [scriptblock]$onToggle) {
@@ -1861,13 +2159,13 @@ function New-ToggleRow([string]$key, [string]$label, [scriptblock]$onToggle) {
     $b.Tag = $key
     $b.Cursor = [System.Windows.Input.Cursors]::Hand
     $b.Margin = New-Object System.Windows.Thickness(0, 2, 0, 2)
-    $b.Background = Brush "#162033"
+    $b.Background = Brush "Transparent"
     $b.BorderThickness = New-Object System.Windows.Thickness(0)
     $b.HorizontalContentAlignment = [System.Windows.HorizontalAlignment]::Stretch
 
     [xml]$tplXml = @"
 <ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="Button">
-    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="9,5">
+    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="6,5">
         <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
     </Border>
     <ControlTemplate.Triggers>
@@ -1886,50 +2184,67 @@ function New-ToggleRow([string]$key, [string]$label, [scriptblock]$onToggle) {
 
     $tb = New-Object System.Windows.Controls.TextBlock
     $tb.Text = $label; $tb.Foreground = Brush "#E2E8F0"; $tb.FontFamily = New-Object System.Windows.Media.FontFamily("Segoe UI")
-    $tb.FontSize = 11.5; $tb.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $tb.FontSize = 12; $tb.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
     [void]$g.Children.Add($tb)
 
-    $badge = New-Object System.Windows.Controls.Border
-    $badge.CornerRadius = New-Object System.Windows.CornerRadius(9)
-    $badge.Padding = New-Object System.Windows.Thickness(7, 1.5, 7, 1.5)
-    [System.Windows.Controls.Grid]::SetColumn($badge, 1)
+    # Modern iOS-style sliding pill toggle switch
+    $track = New-Object System.Windows.Controls.Border
+    $track.Width = 38; $track.Height = 20
+    $track.CornerRadius = New-Object System.Windows.CornerRadius(10)
+    $track.Padding = New-Object System.Windows.Thickness(2)
+    [System.Windows.Controls.Grid]::SetColumn($track, 1)
 
-    $bt = New-Object System.Windows.Controls.TextBlock
-    $bt.FontFamily = New-Object System.Windows.Media.FontFamily("Segoe UI")
-    $bt.FontSize = 9.5; $bt.FontWeight = [System.Windows.FontWeights]::Bold
-    $badge.Child = $bt
-    [void]$g.Children.Add($badge)
+    $knob = New-Object System.Windows.Shapes.Ellipse
+    $knob.Width = 16; $knob.Height = 16; $knob.Fill = Brush "#FFFFFF"
+    $track.Child = $knob
+    [void]$g.Children.Add($track)
 
     $b.Content = $g
     $b.Add_Click($onToggle)
-    $script:MenuToggles[$key] = @{ Badge = $badge; Text = $bt }
+    $script:MenuToggles[$key] = @{ Track = $track; Knob = $knob }
     return $b
+}
+
+$script:PetPillColors = @{
+    "gato"     = @{ Bg = "#D97706"; Fg = "#FFFFFF" }
+    "robot"    = @{ Bg = "#06B6D4"; Fg = "#082F49" }
+    "fantasma" = @{ Bg = "#A855F7"; Fg = "#FFFFFF" }
+    "capibara" = @{ Bg = "#2DD4BF"; Fg = "#042F2E" }
+    "ajolote"  = @{ Bg = "#F472B6"; Fg = "#500724" }
+}
+$script:AccPillColors = @{
+    "ninguno"   = @{ Bg = "#334155"; Fg = "#E2E8F0" }
+    "lentes"    = @{ Bg = "#FACC15"; Fg = "#1E293B" }
+    "corona"    = @{ Bg = "#FB923C"; Fg = "#1E293B" }
+    "audifonos" = @{ Bg = "#38BDF8"; Fg = "#082F49" }
+    "gorrito"   = @{ Bg = "#F472B6"; Fg = "#1E293B" }
 }
 
 function Update-MenuStyles {
     foreach ($id in $script:MenuPetBtns.Keys) {
-        Set-PillStyle $script:MenuPetBtns[$id] ($script:State.pet -eq $id) "#0284C7"
+        $c = $script:PetPillColors[$id]
+        Set-ColorfulPill $script:MenuPetBtns[$id] ($script:State.pet -eq $id) $c.Bg $c.Fg
     }
     foreach ($aid in $script:MenuAccBtns.Keys) {
-        Set-PillStyle $script:MenuAccBtns[$aid] ($script:State.accessory -eq $aid) "#7C3AED"
+        $c = $script:AccPillColors[$aid]
+        Set-ColorfulPill $script:MenuAccBtns[$aid] ($script:State.accessory -eq $aid) $c.Bg $c.Fg
     }
-    foreach ($sk in $script:MenuSizeBtns.Keys) {
-        $v = [double]$sk
-        Set-PillStyle $script:MenuSizeBtns[$sk] ([Math]::Abs($script:State.scale - $v) -lt 0.08) "#0D9488"
+    if ($script:MenuSizeLabel) {
+        $script:MenuSizeLabel.Text = [string]([int][Math]::Round($script:State.scale * 100)) + "%"
     }
     $tMap = @{
-        "walk"    = [bool]$script:State.walk
-        "physics" = [bool]$script:State.physics
-        "hideHud" = [bool]$script:State.hideHud
-        "sound"   = [bool]$script:State.sound
-        "topmost" = [bool]$script:State.topmost
+        "walk"      = [bool]$script:State.walk
+        "physics"   = [bool]$script:State.physics
+        "detachHud" = [bool]$script:State.detachHud
+        "hideHud"   = [bool]$script:State.hideHud
+        "sound"     = [bool]$script:State.sound
+        "topmost"   = [bool]$script:State.topmost
     }
     foreach ($k in $tMap.Keys) {
         if ($script:MenuToggles.ContainsKey($k)) {
             $on = $tMap[$k]
-            $script:MenuToggles[$k].Badge.Background = if ($on) { Brush "#10B981" } else { Brush "#334155" }
-            $script:MenuToggles[$k].Text.Text        = if ($on) { "ON" } else { "OFF" }
-            $script:MenuToggles[$k].Text.Foreground  = if ($on) { Brush "#022C22" } else { Brush "#94A3B8" }
+            $script:MenuToggles[$k].Track.Background = if ($on) { Brush "#22C55E" } else { Brush "#475569" }
+            $script:MenuToggles[$k].Knob.HorizontalAlignment = if ($on) { [System.Windows.HorizontalAlignment]::Right } else { [System.Windows.HorizontalAlignment]::Left }
         }
     }
 }
@@ -1960,6 +2275,7 @@ function Show-PetMenu {
         Background="Transparent"
         Topmost="True"
         ShowInTaskbar="False"
+        ShowActivated="False"
         SizeToContent="WidthAndHeight"
         ResizeMode="NoResize">
     <Border Background="#F50D1320" BorderBrush="#40FFFFFF" BorderThickness="1" CornerRadius="16" Padding="12" Margin="10" Width="256">
@@ -1994,29 +2310,50 @@ function Show-PetMenu {
     [void]$hdr.ColumnDefinitions.Add($hc1); [void]$hdr.ColumnDefinitions.Add($hc2)
 
     $title = New-Object System.Windows.Controls.TextBlock
-    $title.Text = "Token Pet"; $title.Foreground = Brush "#F8FAFC"
+    $title.Text = ([char]0x2699) + " Token Pet"; $title.Foreground = Brush "#F8FAFC"
     $title.FontFamily = New-Object System.Windows.Media.FontFamily("Segoe UI")
     $title.FontSize = 13; $title.FontWeight = [System.Windows.FontWeights]::Bold
     $title.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
     [void]$hdr.Children.Add($title)
 
     $closeX = New-PillButton "X" "close" { Close-PetMenu }
-    Set-PillStyle $closeX $false "#334155"
+    Set-ColorfulPill $closeX $false "#334155" "#E2E8F0"
     $closeX.Padding = New-Object System.Windows.Thickness(7, 1, 7, 1)
     [System.Windows.Controls.Grid]::SetColumn($closeX, 1)
     [void]$hdr.Children.Add($closeX)
     [void]$panel.Children.Add($hdr)
 
+    # Emoji helper (safe UTF-32 surrogate pairs for PS 5.1)
+    $em = @{
+        cat   = [char]::ConvertFromUtf32(0x1F431)
+        bot   = [char]::ConvertFromUtf32(0x1F916)
+        ghost = [char]::ConvertFromUtf32(0x1F47B)
+        capi  = [char]::ConvertFromUtf32(0x1F34A)
+        axo   = [char]::ConvertFromUtf32(0x1FAE7)
+        none  = [char]::ConvertFromUtf32(0x1F6AB)
+        shade = [char]::ConvertFromUtf32(0x1F576)
+        crown = [char]::ConvertFromUtf32(0x1F451)
+        hph   = [char]::ConvertFromUtf32(0x1F3A7)
+        party = [char]::ConvertFromUtf32(0x1F389)
+        paw   = [char]::ConvertFromUtf32(0x1F43E)
+        ball  = [char]::ConvertFromUtf32(0x1F3C0)
+        pin   = [char]::ConvertFromUtf32(0x1F4CC)
+        eye   = [char]::ConvertFromUtf32(0x1F441)
+        snd   = [char]::ConvertFromUtf32(0x1F50A)
+        top   = [char]::ConvertFromUtf32(0x1F51D)
+    }
+
     # Section: Mascota
     $s1 = New-Object System.Windows.Controls.TextBlock
-    $s1.Text = "MASCOTA"; $s1.Foreground = Brush "#64748B"; $s1.FontSize = 9.5; $s1.FontWeight = [System.Windows.FontWeights]::Bold
+    $s1.Text = "MASCOTA"; $s1.Foreground = Brush "#94A3B8"; $s1.FontSize = 9.5; $s1.FontWeight = [System.Windows.FontWeights]::Bold
     $s1.Margin = New-Object System.Windows.Thickness(2, 0, 0, 4)
     [void]$panel.Children.Add($s1)
 
     $petGrid = New-Object System.Windows.Controls.Primitives.UniformGrid
     $petGrid.Columns = 3; $petGrid.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
+    $petEmojis = @{ "gato" = $em.cat; "robot" = $em.bot; "fantasma" = $em.ghost; "capibara" = $em.capi; "ajolote" = $em.axo }
     foreach ($id in $script:PetOrder) {
-        $shortName = ($script:PetMeta[$id].Name -split " ")[0]
+        $shortName = $petEmojis[$id] + " " + ($script:PetMeta[$id].Name -split " ")[0]
         $btn = New-PillButton $shortName $id {
             param($s, $e)
             try { Switch-Pet ([string]$s.Tag) $true; Update-MenuStyles } catch { }
@@ -2028,13 +2365,19 @@ function Show-PetMenu {
 
     # Section: Accesorios
     $s2 = New-Object System.Windows.Controls.TextBlock
-    $s2.Text = "ACCESORIO"; $s2.Foreground = Brush "#64748B"; $s2.FontSize = 9.5; $s2.FontWeight = [System.Windows.FontWeights]::Bold
+    $s2.Text = "ACCESORIO"; $s2.Foreground = Brush "#94A3B8"; $s2.FontSize = 9.5; $s2.FontWeight = [System.Windows.FontWeights]::Bold
     $s2.Margin = New-Object System.Windows.Thickness(2, 0, 0, 4)
     [void]$panel.Children.Add($s2)
 
     $accWrap = New-Object System.Windows.Controls.WrapPanel
     $accWrap.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
-    $accShort = @{ "ninguno" = "Ninguno"; "lentes" = "Lentes"; "corona" = "Corona"; "audifonos" = (U "Aud\u00EDfonos"); "gorrito" = "Gorrito" }
+    $accShort = @{
+        "ninguno"   = $em.none + " Ninguno"
+        "lentes"    = $em.shade + " Lentes"
+        "corona"    = $em.crown + " Corona"
+        "audifonos" = $em.hph + " " + (U "Aud\u00EDfonos")
+        "gorrito"   = $em.party + " Gorrito"
+    }
     foreach ($aid in $script:AccOrder) {
         $btn = New-PillButton $accShort[$aid] $aid {
             param($s, $e)
@@ -2045,28 +2388,42 @@ function Show-PetMenu {
     }
     [void]$panel.Children.Add($accWrap)
 
-    # Section: Tamaño
-    $s3 = New-Object System.Windows.Controls.TextBlock
-    $s3.Text = (U "TAMA\u00D1O"); $s3.Foreground = Brush "#64748B"; $s3.FontSize = 9.5; $s3.FontWeight = [System.Windows.FontWeights]::Bold
-    $s3.Margin = New-Object System.Windows.Thickness(2, 0, 0, 4)
-    [void]$panel.Children.Add($s3)
+    # Section: Tamaño (Smooth interactive Slider 55% - 220%!)
+    $szHdr = New-Object System.Windows.Controls.Grid
+    $szHdr.Margin = New-Object System.Windows.Thickness(2, 0, 2, 4)
+    $sc1 = New-Object System.Windows.Controls.ColumnDefinition; $sc1.Width = New-Object System.Windows.GridLength(1, [System.Windows.GridUnitType]::Star)
+    $sc2 = New-Object System.Windows.Controls.ColumnDefinition; $sc2.Width = [System.Windows.GridLength]::Auto
+    [void]$szHdr.ColumnDefinitions.Add($sc1); [void]$szHdr.ColumnDefinitions.Add($sc2)
 
-    $szGrid = New-Object System.Windows.Controls.Primitives.UniformGrid
-    $szGrid.Columns = 4; $szGrid.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
-    foreach ($sz in @(
-        @{ Label = "70%";  Val = "0.70" },
-        @{ Label = "100%"; Val = "1.00" },
-        @{ Label = "135%"; Val = "1.35" },
-        @{ Label = "175%"; Val = "1.75" }
-    )) {
-        $btn = New-PillButton $sz.Label $sz.Val {
-            param($s, $e)
-            try { Apply-Scale ([double]::Parse([string]$s.Tag, [System.Globalization.CultureInfo]::InvariantCulture)); Play-Sfx "pop"; Update-MenuStyles } catch { }
-        }
-        $script:MenuSizeBtns[$sz.Val] = $btn
-        [void]$szGrid.Children.Add($btn)
-    }
-    [void]$panel.Children.Add($szGrid)
+    $s3 = New-Object System.Windows.Controls.TextBlock
+    $s3.Text = (U "TAMA\u00D1O"); $s3.Foreground = Brush "#94A3B8"; $s3.FontSize = 10; $s3.FontWeight = [System.Windows.FontWeights]::Bold
+    [void]$szHdr.Children.Add($s3)
+
+    $script:MenuSizeLabel = New-Object System.Windows.Controls.TextBlock
+    $script:MenuSizeLabel.Text = [string]([int][Math]::Round($script:State.scale * 100)) + "%"
+    $script:MenuSizeLabel.Foreground = Brush "#38BDF8"; $script:MenuSizeLabel.FontSize = 11; $script:MenuSizeLabel.FontWeight = [System.Windows.FontWeights]::Bold
+    [System.Windows.Controls.Grid]::SetColumn($script:MenuSizeLabel, 1)
+    [void]$szHdr.Children.Add($script:MenuSizeLabel)
+    [void]$panel.Children.Add($szHdr)
+
+    $szSlider = New-Object System.Windows.Controls.Slider
+    $szSlider.Minimum = 0.55; $szSlider.Maximum = 2.20
+    $szSlider.Value = $script:State.scale
+    $szSlider.TickFrequency = 0.05; $szSlider.IsSnapToTickEnabled = $false
+    $szSlider.Margin = New-Object System.Windows.Thickness(2, 0, 2, 10)
+    $szSlider.Cursor = [System.Windows.Input.Cursors]::Hand
+    $szSlider.Add_ValueChanged({
+        param($s, $e)
+        try {
+            $v = [Math]::Round([double]$e.NewValue, 2)
+            $script:State.scale = $v
+            $PetScaleTransform.ScaleX = $v
+            $PetScaleTransform.ScaleY = $v
+            if ($script:MenuSizeLabel) { $script:MenuSizeLabel.Text = [string]([int][Math]::Round($v * 100)) + "%" }
+        } catch { }
+    })
+    $szSlider.Add_PreviewMouseLeftButtonUp({ try { Save-State } catch { } })
+    [void]$panel.Children.Add($szSlider)
 
     # Section: Opciones
     $s4 = New-Object System.Windows.Controls.TextBlock
@@ -2079,25 +2436,27 @@ function Show-PetMenu {
         try {
             $k = [string]$s.Tag
             switch ($k) {
-                "walk"    { $script:State.walk = -not $script:State.walk; $script:Engine.WalkEnabled = $script:State.walk; if (-not $script:State.walk) { $script:Engine.WakeUp() }; Play-Sfx "pop" }
-                "physics" { $script:State.physics = -not $script:State.physics; $script:Engine.PhysicsEnabled = $script:State.physics; Play-Sfx "pop" }
-                "hideHud" { $script:State.hideHud = -not $script:State.hideHud; Apply-UsageVisibility; Play-Sfx "pop" }
-                "sound"   { $script:State.sound = -not $script:State.sound; $script:Engine.SoundEnabled = $script:State.sound; if ($script:State.sound) { Play-Sfx "switch" } }
-                "topmost" { $script:State.topmost = -not $script:State.topmost; $script:Window.Topmost = $script:State.topmost; Play-Sfx "pop" }
+                "walk"      { $script:State.walk = -not $script:State.walk; $script:Engine.WalkEnabled = $script:State.walk; if (-not $script:State.walk) { $script:Engine.WakeUp() }; Play-Sfx "pop" }
+                "physics"   { $script:State.physics = -not $script:State.physics; $script:Engine.PhysicsEnabled = $script:State.physics; Play-Sfx "pop" }
+                "detachHud" { $script:State.detachHud = -not $script:State.detachHud; if ($script:State.detachHud) { $script:State.hideHud = $false }; Apply-UsageVisibility; Play-Sfx "pop" }
+                "hideHud"   { $script:State.hideHud = -not $script:State.hideHud; Apply-UsageVisibility; Play-Sfx "pop" }
+                "sound"     { $script:State.sound = -not $script:State.sound; $script:Engine.SoundEnabled = $script:State.sound; if ($script:State.sound) { Play-Sfx "switch" } }
+                "topmost"   { $script:State.topmost = -not $script:State.topmost; $script:Window.Topmost = $script:State.topmost; if ($script:HudWin) { $script:HudWin.Topmost = $script:State.topmost }; Play-Sfx "pop" }
             }
             Save-State
             Update-MenuStyles
         } catch { }
     }
 
-    [void]$panel.Children.Add((New-ToggleRow "walk" (U "Paseo aut\u00F3nomo y siesta") $toggleHandler))
-    [void]$panel.Children.Add((New-ToggleRow "physics" (U "F\u00EDsica de rebote") $toggleHandler))
-    [void]$panel.Children.Add((New-ToggleRow "hideHud" "Ocultar interfaz" $toggleHandler))
-    [void]$panel.Children.Add((New-ToggleRow "sound" "Sonidos" $toggleHandler))
-    [void]$panel.Children.Add((New-ToggleRow "topmost" "Siempre encima" $toggleHandler))
+    [void]$panel.Children.Add((New-ToggleRow "walk" ($em.paw + " " + (U "Paseo aut\u00F3nomo y siesta")) $toggleHandler))
+    [void]$panel.Children.Add((New-ToggleRow "physics" ($em.ball + " " + (U "F\u00EDsica de rebote")) $toggleHandler))
+    [void]$panel.Children.Add((New-ToggleRow "detachHud" ($em.pin + " Separar barra de cuota") $toggleHandler))
+    [void]$panel.Children.Add((New-ToggleRow "hideHud" ($em.eye + " Ocultar interfaz") $toggleHandler))
+    [void]$panel.Children.Add((New-ToggleRow "sound" ($em.snd + " Sonidos") $toggleHandler))
+    [void]$panel.Children.Add((New-ToggleRow "topmost" ($em.top + " Siempre encima") $toggleHandler))
 
     $closeBtn = New-PillButton "Cerrar mascota" "quit" { Close-PetMenu; $script:Window.Close() }
-    Set-PillStyle $closeBtn $true "#9F1239"
+    Set-ColorfulPill $closeBtn $true "#BE123C" "#FFFFFF"
     $closeBtn.Margin = New-Object System.Windows.Thickness(0, 8, 0, 0)
     $closeBtn.Padding = New-Object System.Windows.Thickness(10, 6, 10, 6)
     [void]$panel.Children.Add($closeBtn)
@@ -2171,7 +2530,37 @@ $script:Window.Add_MouseWheel({
     Play-Sfx "pop"
 })
 
+$script:HudDragStart = $null
+$script:HudDragged   = $false
+
+$QuotaWidget.Add_MouseLeftButtonDown({
+    param($s, $e)
+    if ($script:State.detachHud -and $script:HudWin) {
+        $script:HudDragStart = $e.GetPosition($script:HudWin)
+        $script:HudDragged = $false
+    }
+})
+
+$QuotaWidget.Add_MouseMove({
+    param($s, $e)
+    if ($script:State.detachHud -and $script:HudWin -and $e.LeftButton -eq [System.Windows.Input.MouseButtonState]::Pressed -and $null -ne $script:HudDragStart) {
+        $pt = $e.GetPosition($script:HudWin)
+        if ([Math]::Abs($pt.X - $script:HudDragStart.X) -gt 4 -or [Math]::Abs($pt.Y - $script:HudDragStart.Y) -gt 4) {
+            $script:HudDragged = $true
+            $script:HudDragStart = $null
+            try {
+                $script:HudWin.DragMove()
+                $script:State.hudLeft = [Math]::Round($script:HudWin.Left, 1)
+                $script:State.hudTop  = [Math]::Round($script:HudWin.Top, 1)
+                Save-State
+            } catch { }
+        }
+    }
+})
+
 $QuotaWidget.Add_MouseLeftButtonUp({
+    $script:HudDragStart = $null
+    if ($script:HudDragged) { $script:HudDragged = $false; return }
     $script:Engine.WakeUp()
     $script:State.showUsage = -not $script:State.showUsage
     Apply-UsageVisibility
@@ -2197,6 +2586,12 @@ function Format-Countdown([TimeSpan]$ts) {
     return "Reset ${m}m"
 }
 
+function Format-ModelName([string]$raw) {
+    if (-not $raw) { return "Antigravity" }
+    $clean = $raw -replace "^gemini-\d+-", "Gemini " -replace "-", " "
+    return (Get-Culture).TextInfo.ToTitleCase($clean)
+}
+
 $script:OnUsageSnapshot = [Action[UsageSnapshot]]{
     param($snap)
     $globalTokens = $snap.GlobalTokens
@@ -2207,7 +2602,15 @@ $script:OnUsageSnapshot = [Action[UsageSnapshot]]{
         Play-Sfx "fire"
     }
     $script:LastGlobalTokens = $globalTokens
-    $UsedTokensLabel.Text = Format-Tokens $globalTokens
+    $UsedTokensLabel.Text   = Format-Tokens $globalTokens
+    $InputDetailLabel.Text  = Format-Tokens $snap.GlobalInput
+    $OutputDetailLabel.Text = Format-Tokens $snap.GlobalOutput
+    $CacheDetailLabel.Text  = Format-Tokens $snap.GlobalCache
+    $ModelBadgeLabel.Text   = Format-ModelName $snap.ActiveModel
+    $TurnsDetailLabel.Text  = "$($snap.GlobalTurns) turnos"
+    $ChatDetailLabel.Text   = "Chat actual: " + (Format-Tokens $snap.ActiveChatTokens)
+    $avg = if ($snap.GlobalTurns -gt 0) { [long][Math]::Round($globalTokens / $snap.GlobalTurns) } else { 0 }
+    $AvgDetailLabel.Text    = "~" + (Format-Tokens $avg) + "/turno"
 
     if ($snap.HasQuota) {
         $remFrac = [Math]::Max(0.0, [Math]::Min(1.0, $snap.RemainingFraction))
@@ -2218,13 +2621,23 @@ $script:OnUsageSnapshot = [Action[UsageSnapshot]]{
 
         $pct = [Math]::Round($remFrac * 100.0, 1)
         $PctLabel.Text = ("{0:0.0}%" -f $pct)
-        $accent = if ($pct -ge 50) { "#34D399" } elseif ($pct -ge 20) { "#FBBF24" } else { "#F87171" }
-        $QuotaDot.Fill = Brush $accent
-        $BarFill.Background = Brush $accent
+        if ($pct -ge 50) {
+            $BarFill.Background = Grad "#10B981" "#6EE7B7" 0 0 1 0
+            $BarTrackBorder.BorderBrush = Brush "#6634D399"
+            $BarGlow.Color = ColorOf "#34D399"
+        } elseif ($pct -ge 20) {
+            $BarFill.Background = Grad "#F59E0B" "#FDE047" 0 0 1 0
+            $BarTrackBorder.BorderBrush = Brush "#66FBBF24"
+            $BarGlow.Color = ColorOf "#FBBF24"
+        } else {
+            $BarFill.Background = Grad "#DC2626" "#FCA5A5" 0 0 1 0
+            $BarTrackBorder.BorderBrush = Brush "#66F87171"
+            $BarGlow.Color = ColorOf "#F87171"
+        }
 
         $script:Engine.QuotaState = if ($pct -lt 10) { "panic" } elseif ($pct -lt 30) { "warn" } else { "good" }
         if ($script:SweatDrop) {
-            $script:SweatDrop.Visibility = if ($pct -lt 30) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+            $script:SweatDrop.Visibility = if ($pct -lt 10) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
         }
 
         $BarFillCol.Width  = New-Object System.Windows.GridLength([Math]::Max(0.001, $remFrac), [System.Windows.GridUnitType]::Star)
@@ -2303,6 +2716,7 @@ $script:Window.Add_Loaded({
 
 $script:Window.Add_Closed({
     Close-PetMenu
+    if ($script:HudWin) { try { $script:HudWin.Close() } catch { } }
     if ($script:TrayIcon) {
         try { $script:TrayIcon.Visible = $false; $script:TrayIcon.Dispose() } catch { }
     }
